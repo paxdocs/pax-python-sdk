@@ -47,6 +47,8 @@ dev = [
 [project.urls]
 Homepage = "https://predictasiax.com/developer"
 Documentation = "https://docs.predictasiax.com"
+Repository = "https://github.com/predictasiax/pax-python-sdk"
+Issues = "https://github.com/predictasiax/pax-python-sdk/issues"
 Changelog = "https://docs.predictasiax.com/changelog"
 
 [tool.setuptools.packages.find]
