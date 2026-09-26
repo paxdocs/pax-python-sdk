@@ -10,3 +10,25 @@ __pycache__/
 .ruff_cache/
 *.swp
 .DS_Store
+
+# stale in-place backup files
+*.bak
+*.bak.*
+*.bak_*
+*_bak_*
+*_backup_*
+*.broken.*
+*.dead_*
+*.wave_*
+*.orphan*
+*.interim_*
+*.pretest_*
+*.orig
+*~
+
+# secrets
+.env
+.env.*
+!.env.example
+*.key
+*.pem

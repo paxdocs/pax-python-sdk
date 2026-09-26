@@ -48,7 +48,9 @@ class PaxAuthError(PaxError):
 
 
 class PaxWrongEnvKeyError(PaxAuthError):
-    """401 WRONG_ENV_KEY — sk_live_* used on sandbox or sk_test_* used on production."""
+    """401 WRONG_ENV_KEY — key's tier flag does not match the requested capability
+    (e.g. a tier=self_serve key attempting an operation that requires a
+    production tier like ``verified`` / ``trade_capped`` / ``trade_full``)."""
 
 
 class PaxValidationError(PaxError):

@@ -7,7 +7,7 @@ Wraps ``websocket-client`` with:
     - Heartbeat handled by underlying lib
 
 Example:
-    >>> ws = PaxWSClient(env="sandbox", api_key="sk_test_...")
+    >>> ws = PaxWSClient(api_key="sk_live_...")
     >>> ws.on("fast_tick", lambda evt: print("tick:", evt))
     >>> ws.subscribe(["fast_tick", "trade_executed"])
     >>> ws.run_forever()
@@ -29,12 +29,13 @@ except ImportError as e:
         "or pip install websocket-client"
     ) from e
 
+# Same WSS endpoint for every env — sandbox is a tier on the key, not a host.
 _ENV_URLS = {
     "production": "wss://predictasiax.com/ws",
-    "prod": "wss://predictasiax.com/ws",
-    "live": "wss://predictasiax.com/ws",
-    "sandbox": "wss://sandbox.predictasiax.com/ws",
-    "test": "wss://sandbox.predictasiax.com/ws",
+    "prod":       "wss://predictasiax.com/ws",
+    "live":       "wss://predictasiax.com/ws",
+    "sandbox":    "wss://predictasiax.com/ws",
+    "test":       "wss://predictasiax.com/ws",
 }
 
 _log = logging.getLogger("pax_api.ws")
@@ -44,7 +45,7 @@ class PaxWSClient:
     """PAX WebSocket client with auto-reconnect + typed event dispatch.
 
     Args:
-        api_key: Optional sk_live_/sk_test_ key for AUTH after connect (unlocks
+        api_key: Optional sk_live_ key for AUTH after connect (unlocks
             private channels: account, deposit, security_alert, etc.).
         env: "production" (default) or "sandbox". Overridden by ``url``.
         url: Full ``wss://...`` URL (overrides env).

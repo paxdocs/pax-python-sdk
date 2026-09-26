@@ -40,7 +40,7 @@ def sign_request(
             ``/v1/markets?category=crypto``.
         body: Raw request body as string (empty string for GET/DELETE
             without body). Must be the exact bytes sent on the wire.
-        key_id: Your ``sk_live_*`` or ``sk_test_*`` key ID.
+        key_id: Your ``sk_live_*`` key ID.
         secret: HMAC secret (hex string) obtained at key mint time.
         passphrase: Passphrase obtained at key mint time.
         timestamp_ms: Override timestamp for testing. Defaults to now.

@@ -8,14 +8,17 @@ Auth modes (auto-detected):
     3. Bearer — pass ``bearer_token``. Session-based. Browser/mobile only.
 
 Environment:
-    ``env="production"`` (default) → https://predictasiax.com/api
-    ``env="sandbox"``              → https://sandbox.predictasiax.com/api
-    Pass a full ``base_url`` to override.
+    All ``env`` values resolve to the same canonical origin —
+    ``https://api.predictasiax.com/v1``. Sandbox is a *tier* on the key
+    (``tier=self_serve``), not a separate host. Pass a full ``base_url``
+    to override.
 """
 
 from __future__ import annotations
 
 import json as _json
+import os
+import secrets
 from typing import Any, Callable, Dict, List, Optional
 
 import requests
@@ -24,15 +27,17 @@ from pax_api.auth import sign_request
 from pax_api.errors import PaxError, build_error
 from pax_api.retry import run_with_retry
 
-__version__ = "1.0.0"  # keep in sync with __init__.py + pyproject.toml
+__version__ = "2.4.0"  # keep in sync with __init__.py + pyproject.toml
 
 
+# v2: sandbox is a tier on the key, not a separate host. All env aliases
+# resolve to the same canonical origin.
 _ENV_URLS = {
-    "production": "https://predictasiax.com/api",
-    "prod": "https://predictasiax.com/api",
-    "live": "https://predictasiax.com/api",
-    "sandbox": "https://sandbox.predictasiax.com/api",
-    "test": "https://sandbox.predictasiax.com/api",
+    "production": "https://api.predictasiax.com/v1",
+    "prod":       "https://api.predictasiax.com/v1",
+    "live":       "https://api.predictasiax.com/v1",
+    "sandbox":    "https://api.predictasiax.com/v1",
+    "test":       "https://api.predictasiax.com/v1",
 }
 
 DEFAULT_TIMEOUT = 30.0
@@ -43,12 +48,15 @@ class PaxClient:
     """Synchronous PAX API client.
 
     Examples:
-        Simple API-key read:
+        Simple API-key read (mint an anonymous sandbox key first):
 
-            >>> client = PaxClient(api_key="sk_test_...", env="sandbox")
+            >>> boot = PaxClient(api_key="anonymous")
+            >>> key = boot.mint_sandbox_key(org_name="my-app")
+            >>> print(key["api_key"])   # sk_live_..., shown ONCE — save it
+            >>> client = PaxClient(api_key=key["api_key"])
             >>> client.list_markets(category="crypto", limit=10)
 
-        HMAC-signed trade:
+        HMAC-signed trade (production tier):
 
             >>> client = PaxClient(
             ...     api_key="sk_live_...",
@@ -108,7 +116,8 @@ class PaxClient:
         return headers
 
     def _do_request(self, method: str, path: str, params: Optional[Dict[str, Any]] = None,
-                    json_body: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+                    json_body: Optional[Dict[str, Any]] = None,
+                    extra_headers: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
         url = self.base_url + path
         body = _json.dumps(json_body, separators=(",", ":"), sort_keys=False) if json_body is not None else ""
         # Reconstruct path+query for signing to match what server sees
@@ -120,6 +129,11 @@ class PaxClient:
             if qs:
                 path_for_sig = f"{path}?{qs}"
         headers = self._headers_for(method, path_for_sig, body)
+        if extra_headers:
+            headers.update(extra_headers)
+        # Auto-inject Idempotency-Key for POST/PUT/PATCH/DELETE if not set by caller
+        if method.upper() in ("POST", "PUT", "PATCH", "DELETE") and "Idempotency-Key" not in headers:
+            headers["Idempotency-Key"] = "pax-sdk-" + secrets.token_hex(12)
 
         resp = self._session.request(
             method=method,
@@ -146,9 +160,11 @@ class PaxClient:
         return payload
 
     def _request(self, method: str, path: str, params: Optional[Dict[str, Any]] = None,
-                 json_body: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+                 json_body: Optional[Dict[str, Any]] = None,
+                 extra_headers: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
         return run_with_retry(
-            lambda: self._do_request(method, path, params=params, json_body=json_body),
+            lambda: self._do_request(method, path, params=params, json_body=json_body,
+                                     extra_headers=extra_headers),
             max_attempts=self.max_retries,
         )
 
@@ -279,6 +295,59 @@ class PaxClient:
         """Cancel an open order."""
         return self._request("DELETE", f"/v1/orders/{order_id}")
 
+    def place_orders_batch(self, orders: List[Dict[str, Any]]) -> Dict[str, Any]:
+        """POST /v1/orders/batch — place up to 25 orders in one request (v2.1+).
+
+        Each order dict uses server field names (market_id / outcome_id / side /
+        order_type / size / price / client_order_id). Response contains a
+        ``results`` array with one entry per input plus a ``summary`` — one
+        bad order does not fail the whole batch, inspect ``results[i].ok``.
+        Batch cap is env-tunable server-side (BATCH_ORDERS_MAX default 25);
+        exceeding returns ``413 BATCH_TOO_LARGE``.
+        """
+        return self._request("POST", "/v1/orders/batch", json_body={"orders": orders})
+
+    def cancel_orders_batch(self, order_ids: List[str]) -> Dict[str, Any]:
+        """DELETE /v1/orders/batch — cancel up to 50 orders in one request (v2.1+).
+
+        Response mirrors ``place_orders_batch`` shape. Batch cap env-tunable
+        (BATCH_CANCEL_MAX default 50).
+        """
+        return self._request("DELETE", "/v1/orders/batch", json_body={"orderIds": order_ids})
+
+    def estimate_fees(self, *, size: str, price: str,
+                      market_id: Optional[str] = None,
+                      side: Optional[str] = None,
+                      action: Optional[str] = None,
+                      vip_discount: Optional[float] = None,
+                      sharp_multiplier: Optional[float] = None,
+                      is_mint_taker: bool = False,
+                      is_amm_maker: bool = False,
+                      acquisition_builder_id: Optional[str] = None,
+                      execution_builder_id: Optional[str] = None,
+                      operator_id: Optional[str] = None,
+                      market_creator_id: Optional[str] = None) -> Dict[str, Any]:
+        """GET /v1/fees/estimate — pre-trade 5-actor split preview (v2.1+).
+
+        Returns the same ``fee`` block shape as post-trade responses (splits +
+        attribution + breakdown + ledger_preview). Powered server-side by
+        ``lib/fiveActorFees`` — env-tunable bps flow through automatically.
+        Polymarket has no equivalent endpoint.
+        """
+        params: Dict[str, Any] = {"size": str(size), "price": str(price)}
+        if market_id is not None:              params["market_id"] = market_id
+        if side is not None:                   params["side"] = side
+        if action is not None:                 params["action"] = action
+        if vip_discount is not None:           params["vip_discount"] = str(vip_discount)
+        if sharp_multiplier is not None:       params["sharp_multiplier"] = str(sharp_multiplier)
+        if is_mint_taker:                      params["is_mint_taker"] = "1"
+        if is_amm_maker:                       params["is_amm_maker"] = "1"
+        if acquisition_builder_id is not None: params["acquisition_builder_id"] = acquisition_builder_id
+        if execution_builder_id is not None:   params["execution_builder_id"] = execution_builder_id
+        if operator_id is not None:            params["operator_id"] = operator_id
+        if market_creator_id is not None:      params["market_creator_id"] = market_creator_id
+        return self._request("GET", "/v1/fees/estimate", params=params)
+
     def create_market(self, template_id: str, params: Dict[str, Any],
                       creator_metadata: Optional[Dict[str, Any]] = None,
                       idempotency_key: Optional[str] = None) -> Dict[str, Any]:
@@ -302,19 +371,113 @@ class PaxClient:
     def revoke_api_key(self, key_id: str) -> Dict[str, Any]:
         return self._request("DELETE", f"/v1/keys/{key_id}")
 
-    # ── Sandbox (returns 404 SANDBOX_ONLY on production) ────────────────────
-    def faucet(self) -> Dict[str, Any]:
-        """Mint 10,000 test USDT to your sandbox account. Rate-limited to 1/hour/key."""
-        return self._request("POST", "/v1/sandbox/faucet")
+    # ── Sandbox mint + Builder applications (anonymous, no auth) ────────────
+    def mint_sandbox_key(self, org_name: str, contact_email: Optional[str] = None) -> Dict[str, Any]:
+        """POST /v1/sandbox-keys — mint an anonymous sk_live_ key tagged
+        tier=self_serve with $10/order + $100/day notional caps. The response
+        contains ``api_key`` shown ONCE — save it immediately."""
+        body: Dict[str, Any] = {"org_name": org_name}
+        if contact_email is not None:
+            body["contact_email"] = contact_email
+        return self._request("POST", "/v1/sandbox-keys", json_body=body)
 
-    def reset(self) -> Dict[str, Any]:
-        """Wipe your sandbox positions, cancel orders, reset balance to 0."""
-        return self._request("POST", "/v1/sandbox/reset")
+    def apply(self, track: str, *, org: Optional[str] = None, email: Optional[str] = None,
+              url: Optional[str] = None, description: Optional[str] = None) -> Dict[str, Any]:
+        """POST /v1/apply — apply for a Builder track (``genesis`` / ``self_serve``
+        / ``rfb-japan-app`` / ``rfb-ai-agent`` / ``rfb-telegram-bot`` /
+        ``rfb-news-media`` / ``rfb-sports`` / ``rfb-election`` / ``rfb-terminal``
+        / ``rfb-mm-stack`` / ``data`` / ``app`` / ``agent`` / ``distribution`` /
+        ``market`` / ``liquidity`` / ``oracle`` / ``reviewer`` / ``operator`` /
+        ``institutional``). Auto-approve tracks return ``api_key`` immediately;
+        ``genesis`` and ``institutional`` queue for human review."""
+        body: Dict[str, Any] = {"track": track}
+        if org is not None: body["org"] = org
+        if email is not None: body["email"] = email
+        if url is not None: body["url"] = url
+        if description is not None: body["description"] = description
+        return self._request("POST", "/v1/apply", json_body=body)
 
-    def mock_oracle(self, market_id: str, winning_outcome_id: str) -> Dict[str, Any]:
-        """Force-settle a sandbox market to a chosen outcome (bypasses real oracle)."""
-        return self._request("POST", "/v1/sandbox/mock-oracle",
-                             json_body={"market_id": market_id, "winning_outcome_id": winning_outcome_id})
+    # ── Public audit verifier (v2.2+, no-auth read-only) ────────────────────
+    def audit_status(self) -> Dict[str, Any]:
+        """GET /v1/audit/status — event/batch counts + latest anchor lag."""
+        return self._request("GET", "/v1/audit/status")
+
+    def audit_latest_batch(self) -> Dict[str, Any]:
+        """GET /v1/audit/batches/latest — most recent Merkle batch metadata."""
+        return self._request("GET", "/v1/audit/batches/latest")
+
+    def audit_batch(self, batch_num: int) -> Dict[str, Any]:
+        """GET /v1/audit/batches/{num} — inspect any batch by batch_num."""
+        return self._request("GET", f"/v1/audit/batches/{int(batch_num)}")
+
+    def audit_event(self, seq: int) -> Dict[str, Any]:
+        """GET /v1/audit/events/{seq} — inspect a single hash-chained event."""
+        return self._request("GET", f"/v1/audit/events/{int(seq)}")
+
+    def audit_proof(self, seq: int) -> Dict[str, Any]:
+        """GET /v1/audit/proof/{seq} — Merkle inclusion proof for an event.
+
+        Returns ``merkle_proof`` (sibling hashes) that proves the event is in
+        its batch's ``merkle_root``. Use ``verify_merkle_proof()`` to verify.
+        """
+        return self._request("GET", f"/v1/audit/proof/{int(seq)}")
+
+    def audit_anchor(self, batch_num: int) -> Dict[str, Any]:
+        """GET /v1/audit/anchor/{num} — resolve batch → external anchor URL."""
+        return self._request("GET", f"/v1/audit/anchor/{int(batch_num)}")
+
+    @staticmethod
+    def verify_merkle_proof(leaf: str, root: str, proof: List[str]) -> bool:
+        """Verify a Merkle inclusion proof locally — no PAX call needed.
+
+        Mirrors OpenZeppelin sorted-pair sha256 (identical to server-side
+        batcher + on-chain Solidity ``MerkleProof.verify``).
+        """
+        import hashlib
+        h = leaf
+        for sibling in proof:
+            a, b = (h, sibling) if h < sibling else (sibling, h)
+            h = hashlib.sha256((a + b).encode("ascii")).hexdigest()
+        return h == root
+
+    def get_application(self, application_code: str) -> Dict[str, Any]:
+        """GET /v1/apply/{code} — check application review status."""
+        return self._request("GET", f"/v1/apply/{application_code}")
+
+    # ── Revenue / settle (v2.4+) ─────────────────────────────────────────────
+    def settle_self(self, *, address: str, asset: str = "USDT",
+                    network: str = "polygon", min_amount: float = 0) -> Dict[str, Any]:
+        """POST /v1/builders/me/settle — builder self-serve claim of accrued
+        execution_builder + acquisition_builder fees. Creates a withdrawal_state
+        row; existing pipeline delivers USDT to the provided address.
+        Requires api-key auth (uses the caller's user_id as builder identity).
+        """
+        return self._request("POST", "/v1/builders/me/settle",
+                             json_body={"address": address, "asset": asset,
+                                        "network": network, "min_amount": min_amount})
+
+    def admin_settle_builder(self, user_id: str, *, address: str, asset: str = "USDT",
+                             network: str = "polygon", min_amount: float = 0,
+                             admin_key: Optional[str] = None) -> Dict[str, Any]:
+        """POST /v1/admin/builders/{user_id}/settle — admin claim of a specific
+        builder's earnings. Requires X-Admin-Key (pass via admin_key arg or
+        env ADMIN_HEALTH_TOKEN)."""
+        headers = {"X-Admin-Key": admin_key or os.environ.get("ADMIN_HEALTH_TOKEN", "")}
+        return self._request("POST", f"/v1/admin/builders/{user_id}/settle",
+                             json_body={"address": address, "asset": asset,
+                                        "network": network, "min_amount": min_amount},
+                             extra_headers=headers)
+
+    def admin_settle_creator(self, user_id: str, *, address: str, asset: str = "USDT",
+                             network: str = "polygon", min_amount: float = 0,
+                             admin_key: Optional[str] = None) -> Dict[str, Any]:
+        """POST /v1/admin/creators/{user_id}/settle — admin claim of a specific
+        market creator's FEE_MARKET_CREATOR earnings. Requires X-Admin-Key."""
+        headers = {"X-Admin-Key": admin_key or os.environ.get("ADMIN_HEALTH_TOKEN", "")}
+        return self._request("POST", f"/v1/admin/creators/{user_id}/settle",
+                             json_body={"address": address, "asset": asset,
+                                        "network": network, "min_amount": min_amount},
+                             extra_headers=headers)
 
     # ── Helpers ──────────────────────────────────────────────────────────────
     def close(self) -> None:
