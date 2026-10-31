@@ -26,7 +26,7 @@ caps), not a separate host. Same prefix, same URL — promote to production by
 upgrading the key's tier.
 """
 
-__version__ = "2.4.0"
+__version__ = "2.5.1"
 
 from pax_api.client import PaxClient  # noqa: E402
 from pax_api.ws_client import PaxWSClient  # noqa: E402

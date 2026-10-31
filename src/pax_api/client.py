@@ -27,7 +27,7 @@ from pax_api.auth import sign_request
 from pax_api.errors import PaxError, build_error
 from pax_api.retry import run_with_retry
 
-__version__ = "2.4.0"  # keep in sync with __init__.py + pyproject.toml
+__version__ = "2.5.1"  # keep in sync with __init__.py + pyproject.toml
 
 
 # v2: sandbox is a tier on the key, not a separate host. All env aliases
@@ -430,15 +430,22 @@ class PaxClient:
     def verify_merkle_proof(leaf: str, root: str, proof: List[str]) -> bool:
         """Verify a Merkle inclusion proof locally — no PAX call needed.
 
-        Mirrors OpenZeppelin sorted-pair sha256 (identical to server-side
-        batcher + on-chain Solidity ``MerkleProof.verify``).
+        Sorted-pair SHA-256 over the RAW 32-byte digests (identical to the
+        server-side batcher). Each hex leaf/sibling is decoded to its raw
+        bytes, the pair is sorted by byte value, the raw bytes are concatenated
+        and hashed with SHA-256 — hashing the hex STRINGS instead gives the
+        wrong root. This is OpenZeppelin-style sorted-pair ordering but hashed
+        with SHA-256, NOT keccak256: stock ``MerkleProof.verify`` hashes with
+        keccak256 and will not match these roots. On-chain, verify with a
+        SHA-256 sorted-pair verifier (``sha256(abi.encodePacked(a, b))``).
         """
         import hashlib
-        h = leaf
+        h = bytes.fromhex(leaf)
         for sibling in proof:
-            a, b = (h, sibling) if h < sibling else (sibling, h)
-            h = hashlib.sha256((a + b).encode("ascii")).hexdigest()
-        return h == root
+            s = bytes.fromhex(sibling)
+            a, b = (h, s) if h <= s else (s, h)
+            h = hashlib.sha256(a + b).digest()
+        return h.hex() == root
 
     def get_application(self, application_code: str) -> Dict[str, Any]:
         """GET /v1/apply/{code} — check application review status."""
