@@ -1,48 +1,44 @@
-"""Unit tests for HMAC signing helpers — verify matches Polymarket-compatible spec."""
+"""HMAC signing must match the gateway byte for byte.
+
+Gateway: canonical = [ts, nonce, METHOD, pathname+search, body].join("\\n");
+signature = base64(HMAC-SHA256(key = full sk_live_ key, canonical)).
+"""
 
 import base64
 import hashlib
 import hmac
 
-from pax_api.auth import build_message, sign_request
+import pytest
+
+from pax_api.auth import build_canonical, sign_request
+
+KEY = "sk_live_" + "a" * 40
 
 
-def test_message_construction() -> None:
-    assert build_message("GET", "/v1/markets", "", 1786190400000) == "1786190400000GET/v1/markets"
-    assert build_message("post", "/v1/orders", '{"a":1}', 1) == "1POST/v1/orders{\"a\":1}"
-    assert build_message("GET", "/v1/markets?category=crypto", "", 42) == "42GET/v1/markets?category=crypto"
+def _gateway_sig(ts: str, nonce: str, method: str, path: str, body: str) -> str:
+    canonical = "\n".join([ts, nonce, method, path, body])
+    return base64.b64encode(hmac.new(KEY.encode(), canonical.encode(), hashlib.sha256).digest()).decode()
 
 
-def test_signature_matches_reference() -> None:
-    secret = "0123456789abcdef" * 4  # 64-hex
-    ts = 1786190400000
-    msg = f"{ts}GET/v1/health"
-    expected = base64.b64encode(
-        hmac.new(secret.encode(), msg.encode(), hashlib.sha256).digest()
-    ).decode()
-    headers = sign_request("GET", "/v1/health", "", "sk_live_ABC", secret, "pass", timestamp_ms=ts)
-    assert headers["POLY_ACCESS_KEY"] == "sk_live_ABC"
-    assert headers["POLY_TIMESTAMP"] == str(ts)
-    assert headers["POLY_PASSPHRASE"] == "pass"
-    assert headers["POLY_SIGNATURE"] == expected
+def test_canonical_layout() -> None:
+    assert build_canonical("1700000000", "n1", "post", "/v1/orders?x=1", '{"a":1}') == \
+        '1700000000\nn1\nPOST\n/v1/orders?x=1\n{"a":1}'
 
 
-def test_signature_differs_when_body_changes() -> None:
-    secret = "s" * 32
-    h1 = sign_request("POST", "/v1/orders", '{"size":"1"}', "k", secret, "p", timestamp_ms=1)
-    h2 = sign_request("POST", "/v1/orders", '{"size":"2"}', "k", secret, "p", timestamp_ms=1)
-    assert h1["POLY_SIGNATURE"] != h2["POLY_SIGNATURE"]
+def test_headers_and_signature_match_gateway() -> None:
+    h = sign_request("POST", "/v1/orders", '{"a":1}', "api_0123456789ab", KEY, timestamp=1700000000, nonce="abc")
+    assert set(h) == {"PAX-ADDRESS", "PAX-TIMESTAMP", "PAX-NONCE", "PAX-SIGNATURE"}
+    assert h["PAX-ADDRESS"] == "api_0123456789ab"
+    assert h["PAX-TIMESTAMP"] == "1700000000"  # seconds, not ms
+    assert h["PAX-SIGNATURE"] == _gateway_sig("1700000000", "abc", "POST", "/v1/orders", '{"a":1}')
 
 
-def test_signature_differs_when_timestamp_changes() -> None:
-    secret = "s" * 32
-    h1 = sign_request("GET", "/v1/health", "", "k", secret, "p", timestamp_ms=1)
-    h2 = sign_request("GET", "/v1/health", "", "k", secret, "p", timestamp_ms=2)
-    assert h1["POLY_SIGNATURE"] != h2["POLY_SIGNATURE"]
+def test_fresh_nonce_each_call() -> None:
+    a = sign_request("GET", "/v1/balance", "", "api_x", KEY)
+    b = sign_request("GET", "/v1/balance", "", "api_x", KEY)
+    assert a["PAX-NONCE"] != b["PAX-NONCE"]
 
 
-def test_method_is_upcased() -> None:
-    secret = "s" * 32
-    h1 = sign_request("get", "/v1/health", "", "k", secret, "p", timestamp_ms=1)
-    h2 = sign_request("GET", "/v1/health", "", "k", secret, "p", timestamp_ms=1)
-    assert h1["POLY_SIGNATURE"] == h2["POLY_SIGNATURE"]
+def test_requires_key_id_and_key() -> None:
+    with pytest.raises(ValueError):
+        sign_request("GET", "/v1/balance", "", "", KEY)

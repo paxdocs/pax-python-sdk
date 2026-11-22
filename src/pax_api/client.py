@@ -1,492 +1,392 @@
-"""Synchronous REST client for the PAX Trader Track API.
+"""Synchronous REST client for the PAX API gateway (https://api.predictasiax.com).
 
-Auth modes (auto-detected):
-    1. HMAC — pass ``api_key`` + ``secret`` + ``passphrase``. Every request
-       signed with 5 POLY_* headers. Use for high-security trading bots.
-    2. API Key — pass only ``api_key``. Sent via X-Api-Key header. Simple
-       for read-only or low-risk M2M flows.
-    3. Bearer — pass ``bearer_token``. Session-based. Browser/mobile only.
+Credentials (pick one):
+    1. ``api_key="sk_live_..."`` — sent as ``Authorization: Bearer sk_live_...``.
+    2. ``api_key="sk_live_..."`` + ``key_id="api_..."`` — HMAC request signing
+       with the four ``PAX-*`` headers (see ``pax_api.auth``); the key never
+       travels on the wire.
+    3. ``bearer_token="..."`` — session / OAuth access token.
+    No credentials: only the public endpoints work (health, order book, price
+    history, audit log, sandbox-key mint, apply).
 
-Environment:
-    All ``env`` values resolve to the same canonical origin —
-    ``https://api.predictasiax.com/v1``. Sandbox is a *tier* on the key
-    (``tier=self_serve``), not a separate host. Pass a full ``base_url``
-    to override.
+The base URL is the origin only; every method adds the ``/v1/...`` path. A
+``base_url`` ending in ``/v1`` is accepted and normalised.
 """
 
 from __future__ import annotations
 
 import json as _json
-import os
 import secrets
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Dict, List, Mapping, Optional, Sequence
+from urllib.parse import quote, urlencode
 
 import requests
 
+from pax_api import audit as _audit
 from pax_api.auth import sign_request
-from pax_api.errors import PaxError, build_error
+from pax_api.errors import build_error
 from pax_api.retry import run_with_retry
 
-__version__ = "2.5.1"  # keep in sync with __init__.py + pyproject.toml
+__version__ = "3.0.0"  # keep in sync with __init__.py + pyproject.toml
 
-
-# v2: sandbox is a tier on the key, not a separate host. All env aliases
-# resolve to the same canonical origin.
-_ENV_URLS = {
-    "production": "https://api.predictasiax.com/v1",
-    "prod":       "https://api.predictasiax.com/v1",
-    "live":       "https://api.predictasiax.com/v1",
-    "sandbox":    "https://api.predictasiax.com/v1",
-    "test":       "https://api.predictasiax.com/v1",
-}
-
+DEFAULT_BASE_URL = "https://api.predictasiax.com"
 DEFAULT_TIMEOUT = 30.0
 DEFAULT_USER_AGENT = f"pax-api-python/{__version__}"
+_API_KEY_PREFIXES = ("sk_live_", "sk_test_", "pax_")
+_MUTATING = ("POST", "PUT", "PATCH", "DELETE")
+
+
+def _normalize_base_url(url: str) -> str:
+    u = url.strip().rstrip("/")
+    if u.endswith("/v1"):
+        u = u[: -len("/v1")]
+    return u
+
+
+def _seg(value: str) -> str:
+    return quote(str(value), safe="")
+
+
+def _new_idempotency_key() -> str:
+    return "pax-sdk-" + secrets.token_hex(12)
 
 
 class PaxClient:
     """Synchronous PAX API client.
 
     Examples:
-        Simple API-key read (mint an anonymous sandbox key first):
+        Public reads, no key:
 
-            >>> boot = PaxClient(api_key="anonymous")
-            >>> key = boot.mint_sandbox_key(org_name="my-app")
-            >>> print(key["api_key"])   # sk_live_..., shown ONCE — save it
-            >>> client = PaxClient(api_key=key["api_key"])
-            >>> client.list_markets(category="crypto", limit=10)
+            >>> pax = PaxClient()
+            >>> pax.audit_status()
 
-        HMAC-signed trade (production tier):
+        Mint a sandbox key (shown once), then use it:
 
-            >>> client = PaxClient(
-            ...     api_key="sk_live_...",
-            ...     secret="<32-bytes hex>",
-            ...     passphrase="<passphrase>",
-            ... )
-            >>> client.place_order(market_id="m_...", outcome_id="yes",
-            ...                    side="buy", order_type="market", size="100")
+            >>> key = PaxClient().mint_sandbox_key(org_name="my-app")
+            >>> pax = PaxClient(api_key=key["data"]["api_key"])
 
-        Session bearer (rare — browser/mobile):
+        HMAC signing:
 
-            >>> client = PaxClient(bearer_token="<session token>")
+            >>> pax = PaxClient(api_key="sk_live_...", key_id="api_...")
+            >>> pax.place_order(market_id="...", side="yes", price="0.42", size="10")
     """
 
     def __init__(
         self,
         api_key: Optional[str] = None,
-        secret: Optional[str] = None,
-        passphrase: Optional[str] = None,
+        key_id: Optional[str] = None,
         bearer_token: Optional[str] = None,
         env: str = "production",
         base_url: Optional[str] = None,
         timeout: float = DEFAULT_TIMEOUT,
         max_retries: int = 5,
         user_agent: Optional[str] = None,
+        secret: Optional[str] = None,
+        passphrase: Optional[str] = None,
     ) -> None:
-        if not (api_key or bearer_token):
-            raise ValueError("Provide api_key or bearer_token")
-        if secret and not passphrase:
-            raise ValueError("Provide passphrase together with secret for HMAC")
+        if secret is not None or passphrase is not None:
+            raise ValueError(
+                "secret/passphrase are not part of the PAX API. For HMAC signing pass "
+                "api_key='sk_live_...' (the HMAC key) and key_id='api_...' (sent as PAX-ADDRESS)."
+            )
+        if api_key == "anonymous":  # 2.x idiom for unauthenticated calls
+            api_key = None
+        if api_key is not None and not api_key.startswith(_API_KEY_PREFIXES):
+            raise ValueError("api_key must start with sk_live_, sk_test_ or pax_")
+        if key_id is not None and not api_key:
+            raise ValueError("key_id (HMAC) needs api_key='sk_live_...' as the signing key")
+        if api_key and bearer_token:
+            raise ValueError("Pass either api_key or bearer_token, not both")
+        del env  # one host for every environment; sandbox is a tier on the key
 
         self.api_key = api_key
-        self.secret = secret
-        self.passphrase = passphrase
+        self.key_id = key_id
         self.bearer_token = bearer_token
-        self.base_url = (base_url or _ENV_URLS.get(env.lower()) or _ENV_URLS["production"]).rstrip("/")
+        self.base_url = _normalize_base_url(base_url or DEFAULT_BASE_URL)
         self.timeout = timeout
-        self.max_retries = max_retries
+        self.max_retries = max(1, int(max_retries))
         self.user_agent = user_agent or DEFAULT_USER_AGENT
         self._session = requests.Session()
         self._session.headers.update({"User-Agent": self.user_agent, "Accept": "application/json"})
 
-    # ── low-level request plumbing ──────────────────────────────────────────
-    def _headers_for(self, method: str, path_with_query: str, body: str) -> Dict[str, str]:
-        headers: Dict[str, str] = {}
-        if body:
-            headers["Content-Type"] = "application/json"
-        if self.secret and self.passphrase and self.api_key:
-            # HMAC — path must NOT include /api prefix if base_url already includes /api.
-            # Server signs against the URL path AFTER /api. We strip /api if present.
-            sig_path = path_with_query
-            headers.update(sign_request(method, sig_path, body, self.api_key, self.secret, self.passphrase))
-        elif self.api_key:
-            headers["X-Api-Key"] = self.api_key
-        elif self.bearer_token:
-            headers["Authorization"] = f"Bearer {self.bearer_token}"
-        return headers
+    @property
+    def auth_mode(self) -> str:
+        if self.api_key and self.key_id:
+            return "hmac"
+        if self.api_key:
+            return "api_key"
+        if self.bearer_token:
+            return "bearer"
+        return "none"
 
-    def _do_request(self, method: str, path: str, params: Optional[Dict[str, Any]] = None,
-                    json_body: Optional[Dict[str, Any]] = None,
-                    extra_headers: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
-        url = self.base_url + path
-        body = _json.dumps(json_body, separators=(",", ":"), sort_keys=False) if json_body is not None else ""
-        # Reconstruct path+query for signing to match what server sees
-        # (requests will apply params to URL — replicate here for signature)
-        path_for_sig = path
-        if params:
-            from urllib.parse import urlencode
-            qs = urlencode(params, doseq=True)
-            if qs:
-                path_for_sig = f"{path}?{qs}"
-        headers = self._headers_for(method, path_for_sig, body)
-        if extra_headers:
-            headers.update(extra_headers)
-        # Auto-inject Idempotency-Key for POST/PUT/PATCH/DELETE if not set by caller
-        if method.upper() in ("POST", "PUT", "PATCH", "DELETE") and "Idempotency-Key" not in headers:
-            headers["Idempotency-Key"] = "pax-sdk-" + secrets.token_hex(12)
+    # ── request plumbing ────────────────────────────────────────────────────
+    def _auth_headers(self, method: str, path_with_query: str, body: str) -> Dict[str, str]:
+        mode = self.auth_mode
+        if mode == "hmac":
+            assert self.key_id and self.api_key
+            return sign_request(method, path_with_query, body, self.key_id, self.api_key)
+        if mode == "api_key":
+            return {"Authorization": f"Bearer {self.api_key}"}
+        if mode == "bearer":
+            return {"Authorization": f"Bearer {self.bearer_token}"}
+        return {}
 
+    def _do_request(self, method: str, path_with_query: str, body: str,
+                    headers: Dict[str, str]) -> Any:
+        # Auth headers are rebuilt on every attempt: HMAC needs a fresh nonce
+        # and timestamp, while the Idempotency-Key in ``headers`` stays fixed.
+        h = dict(headers)
+        h.update(self._auth_headers(method, path_with_query, body))
         resp = self._session.request(
             method=method,
-            url=url,
-            params=params,
-            data=body if body else None,
-            headers=headers,
+            url=self.base_url + path_with_query,
+            data=body.encode("utf-8") if body else None,
+            headers=h,
             timeout=self.timeout,
             allow_redirects=False,
         )
         try:
-            payload = resp.json()
+            payload: Any = resp.json()
         except ValueError:
             payload = {"ok": False, "error": {"code": "MALFORMED_RESPONSE", "message": resp.text[:300]}}
 
-        if resp.status_code >= 400 or (isinstance(payload, dict) and payload.get("ok") is False):
+        is_error_envelope = isinstance(payload, dict) and (
+            payload.get("ok") is False or (resp.status_code >= 400 and "error" in payload)
+        )
+        if resp.status_code >= 400 or is_error_envelope:
+            if not isinstance(payload, dict):
+                payload = {"ok": False, "error": {"code": "HTTP_%d" % resp.status_code, "message": str(payload)[:300]}}
             retry_after = resp.headers.get("Retry-After")
-            retry_after_i: Optional[int] = None
             try:
-                retry_after_i = int(retry_after) if retry_after is not None else None
+                retry_after_i: Optional[int] = int(retry_after) if retry_after is not None else None
             except (TypeError, ValueError):
                 retry_after_i = None
             raise build_error(resp.status_code, payload, retry_after=retry_after_i)
         return payload
 
-    def _request(self, method: str, path: str, params: Optional[Dict[str, Any]] = None,
-                 json_body: Optional[Dict[str, Any]] = None,
-                 extra_headers: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+    def _request(self, method: str, path: str, params: Optional[Mapping[str, Any]] = None,
+                 json_body: Optional[Any] = None, idempotency_key: Optional[str] = None,
+                 extra_headers: Optional[Mapping[str, str]] = None) -> Any:
+        method = method.upper()
+        clean = {k: v for k, v in (params or {}).items() if v is not None}
+        qs = urlencode(clean, doseq=True)
+        path_with_query = f"{path}?{qs}" if qs else path
+        body = _json.dumps(json_body, separators=(",", ":")) if json_body is not None else ""
+        headers: Dict[str, str] = {}
+        if body:
+            headers["Content-Type"] = "application/json"
+        if extra_headers:
+            headers.update(extra_headers)
+        if method in _MUTATING and "Idempotency-Key" not in headers:
+            # One key per logical call, reused by every retry of that call.
+            headers["Idempotency-Key"] = idempotency_key or _new_idempotency_key()
         return run_with_retry(
-            lambda: self._do_request(method, path, params=params, json_body=json_body,
-                                     extra_headers=extra_headers),
+            lambda: self._do_request(method, path_with_query, body, headers),
             max_attempts=self.max_retries,
         )
 
-    # ── Discovery ────────────────────────────────────────────────────────────
-    def list_markets(self, category: Optional[str] = None, market_type: Optional[str] = None,
-                     status: Optional[str] = None, cursor: Optional[str] = None,
-                     limit: int = 50) -> Dict[str, Any]:
-        """List active markets. Public — no auth strictly required.
-
-        Args:
-            category: e.g. "crypto", "sports", "politics".
-            market_type: "fast" | "normal" | "creator".
-            status: "active" | "locked" | "settling".
-            cursor: Opaque pagination cursor from previous ``meta.next_cursor``.
-            limit: 1-500 (default 50).
-        """
-        params: Dict[str, Any] = {"limit": max(1, min(500, limit))}
-        if category:
-            params["category"] = category
-        if market_type:
-            params["market_type"] = market_type
-        if status:
-            params["status"] = status
-        if cursor:
-            params["cursor"] = cursor
-        return self._request("GET", "/v1/markets", params=params)
-
-    def get_market(self, market_id: str) -> Dict[str, Any]:
-        """Get one market's detail (envelope with ``data`` containing Market)."""
-        return self._request("GET", f"/v1/markets/{market_id}")
-
-    def list_templates(self, category: Optional[str] = None,
-                       market_type: Optional[str] = None) -> Dict[str, Any]:
-        """List active market templates."""
-        params: Dict[str, Any] = {}
-        if category:
-            params["category"] = category
-        if market_type:
-            params["market_type"] = market_type
-        return self._request("GET", "/v1/markets/templates", params=params or None)
-
-    def get_health(self) -> Dict[str, Any]:
-        """API health check."""
+    # ── health / discovery ───────────────────────────────────────────────────
+    def get_health(self) -> Any:
+        """GET /v1/health."""
         return self._request("GET", "/v1/health")
 
-    # ── Market Data ──────────────────────────────────────────────────────────
-    def get_candles(self, market_id: str, outcome_id: str, interval: str = "1m",
-                    from_ms: Optional[int] = None, to_ms: Optional[int] = None,
-                    limit: int = 500) -> Dict[str, Any]:
-        """OHLCV candles for a market outcome's price history.
+    def list_markets(self, **params: Any) -> Any:
+        """GET /v1/markets. Extra keyword arguments are sent as query parameters."""
+        return self._request("GET", "/v1/markets", params=params)
+
+    def get_market(self, market_id: str) -> Any:
+        """GET /v1/markets/{id}."""
+        return self._request("GET", f"/v1/markets/{_seg(market_id)}")
+
+    def list_templates(self, **params: Any) -> Any:
+        """GET /v1/markets/templates."""
+        return self._request("GET", "/v1/markets/templates", params=params)
+
+    def list_categories(self) -> Any:
+        """GET /v1/markets/categories."""
+        return self._request("GET", "/v1/markets/categories")
+
+    # ── market data (public) ─────────────────────────────────────────────────
+    def get_orderbook(self, market_id: str) -> Any:
+        """GET /v1/markets/{id}/orderbook — current book snapshot."""
+        return self._request("GET", f"/v1/markets/{_seg(market_id)}/orderbook")
+
+    def get_price_history(self, market_id: str, range: str = "1d") -> Any:  # noqa: A002
+        """GET /v1/markets/{id}/price-history — ``range`` is 1h|6h|1d|7d|30d|90d."""
+        return self._request("GET", f"/v1/markets/{_seg(market_id)}/price-history", params={"range": range})
+
+    def get_resolution(self, market_id: str) -> Any:
+        """GET /v1/markets/{id}/resolution — resolver verdict and evidence."""
+        return self._request("GET", f"/v1/markets/{_seg(market_id)}/resolution")
+
+    # ── account (scope portfolio:read / orders:read) ─────────────────────────
+    def get_balance(self) -> Any:
+        """GET /v1/balance."""
+        return self._request("GET", "/v1/balance")
+
+    def get_portfolio(self, **params: Any) -> Any:
+        """GET /v1/portfolio — positions plus balances."""
+        return self._request("GET", "/v1/portfolio", params=params)
+
+    def get_positions(self) -> Any:
+        """GET /v1/positions."""
+        return self._request("GET", "/v1/positions")
+
+    def get_orders(self, **params: Any) -> Any:
+        """GET /v1/orders — the caller's orders (e.g. ``status="open"``)."""
+        return self._request("GET", "/v1/orders", params=params)
+
+    def get_order_history(self, limit: Optional[int] = None, cursor: Optional[str] = None) -> Any:
+        """GET /v1/orders/history — filled and cancelled orders."""
+        return self._request("GET", "/v1/orders/history", params={"limit": limit, "cursor": cursor})
+
+    # ── trading (scope orders:create / orders:cancel) ───────────────────────
+    def place_order(self, market_id: str, side: str, price: Any, size: Any,
+                    client_order_id: Optional[str] = None, funding_mode: Optional[str] = None,
+                    idempotency_key: Optional[str] = None) -> Any:
+        """POST /v1/orders — limit BUY of one outcome.
 
         Args:
-            interval: "1m" | "5m" | "15m" | "30m" | "1h" | "4h" | "1d".
+            side: ``"yes"`` or ``"no"`` — the outcome to buy.
+            price: Limit price, 0.01..0.99 (decimal string or number).
+            size: Shares (> 0).
+            client_order_id: Engine-side dedupe key. Generated once per call when
+                omitted, so a retried request can never place a second order.
+            funding_mode: Optional, passed through as ``funding_mode``.
+            idempotency_key: Optional Idempotency-Key header (generated if omitted).
         """
-        params: Dict[str, Any] = {"outcome_id": outcome_id, "interval": interval,
-                                  "limit": max(1, min(500, limit))}
-        if from_ms is not None:
-            params["from_ms"] = from_ms
-        if to_ms is not None:
-            params["to_ms"] = to_ms
-        return self._request("GET", f"/v1/candles/{market_id}", params=params)
-
-    def get_orderbook(self, market_id: str, outcome_id: str, depth: int = 20) -> Dict[str, Any]:
-        """Top-of-book depth snapshot."""
-        return self._request("GET", f"/v1/orderbook/{market_id}",
-                             params={"outcome_id": outcome_id, "depth": max(1, min(100, depth))})
-
-    def get_trades(self, market_id: str, outcome_id: Optional[str] = None,
-                   cursor: Optional[str] = None, limit: int = 50) -> Dict[str, Any]:
-        """Recent public trades tape for a market."""
-        params: Dict[str, Any] = {"limit": max(1, min(500, limit))}
-        if outcome_id:
-            params["outcome_id"] = outcome_id
-        if cursor:
-            params["cursor"] = cursor
-        return self._request("GET", f"/v1/trades/{market_id}", params=params)
-
-    # ── Account ──────────────────────────────────────────────────────────────
-    def get_account(self) -> Dict[str, Any]:
-        """Get authenticated account snapshot."""
-        return self._request("GET", "/v1/account")
-
-    def get_positions(self) -> Dict[str, Any]:
-        """List open positions for the authenticated account."""
-        return self._request("GET", "/v1/account/positions")
-
-    def get_orders(self, status: Optional[str] = None, cursor: Optional[str] = None,
-                   limit: int = 50) -> Dict[str, Any]:
-        """List orders (active + recent)."""
-        params: Dict[str, Any] = {"limit": max(1, min(500, limit))}
-        if status:
-            params["status"] = status
-        if cursor:
-            params["cursor"] = cursor
-        return self._request("GET", "/v1/account/orders", params=params)
-
-    def get_own_trades(self, cursor: Optional[str] = None, limit: int = 50) -> Dict[str, Any]:
-        """List own trade fills."""
-        params: Dict[str, Any] = {"limit": max(1, min(500, limit))}
-        if cursor:
-            params["cursor"] = cursor
-        return self._request("GET", "/v1/account/trades", params=params)
-
-    # ── Trading ──────────────────────────────────────────────────────────────
-    def place_order(self, market_id: str, outcome_id: str, side: str, order_type: str,
-                    size: str, price: Optional[str] = None,
-                    client_order_id: Optional[str] = None) -> Dict[str, Any]:
-        """Place an order. Engine-agnostic (server routes to AMM or CLOB).
-
-        Args:
-            side: "buy" | "sell".
-            order_type: "market" | "limit". ``price`` required if limit.
-            size: Decimal string (e.g. "100" or "0.5").
-            price: Required when order_type=limit. Decimal string.
-            client_order_id: Idempotency key — retry-safe within 24h.
-        """
+        s = str(side).lower()
+        if s not in ("yes", "no"):
+            raise ValueError("side must be 'yes' or 'no' (the outcome to buy)")
         body: Dict[str, Any] = {
-            "market_id": market_id, "outcome_id": outcome_id,
-            "side": side, "order_type": order_type, "size": str(size),
+            "market_id": market_id,
+            "side": s,
+            "price": str(price),
+            "size": str(size),
+            "client_order_id": client_order_id or ("pax-sdk-" + secrets.token_hex(12)),
         }
-        if price is not None:
-            body["price"] = str(price)
-        if client_order_id:
-            body["client_order_id"] = client_order_id
-        return self._request("POST", "/v1/orders", json_body=body)
+        if funding_mode is not None:
+            body["funding_mode"] = funding_mode
+        return self._request("POST", "/v1/orders", json_body=body, idempotency_key=idempotency_key)
 
-    def cancel_order(self, order_id: str) -> Dict[str, Any]:
-        """Cancel an open order."""
-        return self._request("DELETE", f"/v1/orders/{order_id}")
+    def place_orders_batch(self, orders: Sequence[Mapping[str, Any]],
+                           idempotency_key: Optional[str] = None) -> Any:
+        """POST /v1/orders/batch — each order uses the ``place_order`` fields.
 
-    def place_orders_batch(self, orders: List[Dict[str, Any]]) -> Dict[str, Any]:
-        """POST /v1/orders/batch — place up to 25 orders in one request (v2.1+).
-
-        Each order dict uses server field names (market_id / outcome_id / side /
-        order_type / size / price / client_order_id). Response contains a
-        ``results`` array with one entry per input plus a ``summary`` — one
-        bad order does not fail the whole batch, inspect ``results[i].ok``.
-        Batch cap is env-tunable server-side (BATCH_ORDERS_MAX default 25);
-        exceeding returns ``413 BATCH_TOO_LARGE``.
+        A ``client_order_id`` is added to any order that lacks one.
         """
-        return self._request("POST", "/v1/orders/batch", json_body={"orders": orders})
+        wire: List[Dict[str, Any]] = []
+        for o in orders:
+            d = dict(o)
+            d.setdefault("client_order_id", "pax-sdk-" + secrets.token_hex(12))
+            wire.append(d)
+        return self._request("POST", "/v1/orders/batch", json_body={"orders": wire},
+                             idempotency_key=idempotency_key)
 
-    def cancel_orders_batch(self, order_ids: List[str]) -> Dict[str, Any]:
-        """DELETE /v1/orders/batch — cancel up to 50 orders in one request (v2.1+).
+    def cancel_order(self, order_id: str) -> Any:
+        """DELETE /v1/orders/{id}."""
+        return self._request("DELETE", f"/v1/orders/{_seg(order_id)}")
 
-        Response mirrors ``place_orders_batch`` shape. Batch cap env-tunable
-        (BATCH_CANCEL_MAX default 50).
-        """
-        return self._request("DELETE", "/v1/orders/batch", json_body={"orderIds": order_ids})
+    def cancel_all_orders(self, market_id: Optional[str] = None) -> Any:
+        """POST /v1/orders/cancel-all — every resting order, or one market's."""
+        body = {"market_id": market_id} if market_id else {}
+        return self._request("POST", "/v1/orders/cancel-all", json_body=body)
 
-    def estimate_fees(self, *, size: str, price: str,
-                      market_id: Optional[str] = None,
-                      side: Optional[str] = None,
-                      action: Optional[str] = None,
-                      vip_discount: Optional[float] = None,
-                      sharp_multiplier: Optional[float] = None,
-                      is_mint_taker: bool = False,
-                      is_amm_maker: bool = False,
-                      acquisition_builder_id: Optional[str] = None,
-                      execution_builder_id: Optional[str] = None,
-                      operator_id: Optional[str] = None,
-                      market_creator_id: Optional[str] = None) -> Dict[str, Any]:
-        """GET /v1/fees/estimate — pre-trade 5-actor split preview (v2.1+).
+    def estimate_fees(self, **params: Any) -> Any:
+        """GET /v1/fees/estimate — pre-trade fee preview (``size``, ``price``, ...)."""
+        return self._request("GET", "/v1/fees/estimate", params={k: str(v) for k, v in params.items()})
 
-        Returns the same ``fee`` block shape as post-trade responses (splits +
-        attribution + breakdown + ledger_preview). Powered server-side by
-        ``lib/fiveActorFees`` — env-tunable bps flow through automatically.
-        Polymarket has no equivalent endpoint.
-        """
-        params: Dict[str, Any] = {"size": str(size), "price": str(price)}
-        if market_id is not None:              params["market_id"] = market_id
-        if side is not None:                   params["side"] = side
-        if action is not None:                 params["action"] = action
-        if vip_discount is not None:           params["vip_discount"] = str(vip_discount)
-        if sharp_multiplier is not None:       params["sharp_multiplier"] = str(sharp_multiplier)
-        if is_mint_taker:                      params["is_mint_taker"] = "1"
-        if is_amm_maker:                       params["is_amm_maker"] = "1"
-        if acquisition_builder_id is not None: params["acquisition_builder_id"] = acquisition_builder_id
-        if execution_builder_id is not None:   params["execution_builder_id"] = execution_builder_id
-        if operator_id is not None:            params["operator_id"] = operator_id
-        if market_creator_id is not None:      params["market_creator_id"] = market_creator_id
-        return self._request("GET", "/v1/fees/estimate", params=params)
+    def create_market(self, *, title: str, rules_text: str, resolution_rule: str,
+                      primary_source_url: str, cutoff_time_ms: int, resolution_deadline_ms: int,
+                      backup_source_urls: Optional[Sequence[str]] = None,
+                      edge_cases_text: Optional[str] = None, description: Optional[str] = None,
+                      idempotency_key: Optional[str] = None) -> Any:
+        """POST /v1/composer/markets — create a market (sources must be https)."""
+        body: Dict[str, Any] = {
+            "title": title,
+            "rules_text": rules_text,
+            "resolution_rule": resolution_rule,
+            "primary_source_url": primary_source_url,
+            "cutoff_time_ms": int(cutoff_time_ms),
+            "resolution_deadline_ms": int(resolution_deadline_ms),
+        }
+        if backup_source_urls:
+            body["backup_source_urls"] = list(backup_source_urls)
+        if edge_cases_text is not None:
+            body["edge_cases_text"] = edge_cases_text
+        if description is not None:
+            body["description"] = description
+        return self._request("POST", "/v1/composer/markets", json_body=body, idempotency_key=idempotency_key)
 
-    def create_market(self, template_id: str, params: Dict[str, Any],
-                      creator_metadata: Optional[Dict[str, Any]] = None,
-                      idempotency_key: Optional[str] = None) -> Dict[str, Any]:
-        """Create a market from a template. Deterministic ID — idempotent."""
-        body: Dict[str, Any] = {"template_id": template_id, "params": params}
-        if creator_metadata:
-            body["creator_metadata"] = creator_metadata
-        if idempotency_key:
-            body["idempotency_key"] = idempotency_key
-        return self._request("POST", "/v1/markets", json_body=body)
-
-    # ── Keys ─────────────────────────────────────────────────────────────────
-    def create_api_key(self, name: str = "default", scopes: Optional[List[str]] = None) -> Dict[str, Any]:
-        """Mint a new API key. Requires session bearer auth."""
-        body = {"name": name, "scopes": scopes or ["read"]}
-        return self._request("POST", "/v1/keys", json_body=body)
-
-    def list_api_keys(self) -> Dict[str, Any]:
-        return self._request("GET", "/v1/keys")
-
-    def revoke_api_key(self, key_id: str) -> Dict[str, Any]:
-        return self._request("DELETE", f"/v1/keys/{key_id}")
-
-    # ── Sandbox mint + Builder applications (anonymous, no auth) ────────────
-    def mint_sandbox_key(self, org_name: str, contact_email: Optional[str] = None) -> Dict[str, Any]:
-        """POST /v1/sandbox-keys — mint an anonymous sk_live_ key tagged
-        tier=self_serve with $10/order + $100/day notional caps. The response
-        contains ``api_key`` shown ONCE — save it immediately."""
+    # ── onboarding (no auth) ─────────────────────────────────────────────────
+    def mint_sandbox_key(self, org_name: str, contact_handle: Optional[str] = None) -> Any:
+        """POST /v1/sandbox-keys — anonymous sandbox key; ``api_key`` is shown once."""
         body: Dict[str, Any] = {"org_name": org_name}
-        if contact_email is not None:
-            body["contact_email"] = contact_email
+        if contact_handle is not None:
+            body["contact_handle"] = contact_handle
         return self._request("POST", "/v1/sandbox-keys", json_body=body)
 
     def apply(self, track: str, *, org: Optional[str] = None, email: Optional[str] = None,
-              url: Optional[str] = None, description: Optional[str] = None) -> Dict[str, Any]:
-        """POST /v1/apply — apply for a Builder track (``genesis`` / ``self_serve``
-        / ``rfb-japan-app`` / ``rfb-ai-agent`` / ``rfb-telegram-bot`` /
-        ``rfb-news-media`` / ``rfb-sports`` / ``rfb-election`` / ``rfb-terminal``
-        / ``rfb-mm-stack`` / ``data`` / ``app`` / ``agent`` / ``distribution`` /
-        ``market`` / ``liquidity`` / ``oracle`` / ``reviewer`` / ``operator`` /
-        ``institutional``). Auto-approve tracks return ``api_key`` immediately;
-        ``genesis`` and ``institutional`` queue for human review."""
+              url: Optional[str] = None, description: Optional[str] = None) -> Any:
+        """POST /v1/apply — apply for a builder track."""
         body: Dict[str, Any] = {"track": track}
-        if org is not None: body["org"] = org
-        if email is not None: body["email"] = email
-        if url is not None: body["url"] = url
-        if description is not None: body["description"] = description
+        for k, v in (("org", org), ("email", email), ("url", url), ("description", description)):
+            if v is not None:
+                body[k] = v
         return self._request("POST", "/v1/apply", json_body=body)
 
-    # ── Public audit verifier (v2.2+, no-auth read-only) ────────────────────
-    def audit_status(self) -> Dict[str, Any]:
-        """GET /v1/audit/status — event/batch counts + latest anchor lag."""
-        return self._request("GET", "/v1/audit/status")
+    def get_application(self, application_code: str) -> Any:
+        """GET /v1/apply/{ba_...} — application status."""
+        return self._request("GET", f"/v1/apply/{_seg(application_code)}")
 
-    def audit_latest_batch(self) -> Dict[str, Any]:
-        """GET /v1/audit/batches/latest — most recent Merkle batch metadata."""
-        return self._request("GET", "/v1/audit/batches/latest")
-
-    def audit_batch(self, batch_num: int) -> Dict[str, Any]:
-        """GET /v1/audit/batches/{num} — inspect any batch by batch_num."""
-        return self._request("GET", f"/v1/audit/batches/{int(batch_num)}")
-
-    def audit_event(self, seq: int) -> Dict[str, Any]:
-        """GET /v1/audit/events/{seq} — inspect a single hash-chained event."""
-        return self._request("GET", f"/v1/audit/events/{int(seq)}")
-
-    def audit_proof(self, seq: int) -> Dict[str, Any]:
-        """GET /v1/audit/proof/{seq} — Merkle inclusion proof for an event.
-
-        Returns ``merkle_proof`` (sibling hashes) that proves the event is in
-        its batch's ``merkle_root``. Use ``verify_merkle_proof()`` to verify.
-        """
-        return self._request("GET", f"/v1/audit/proof/{int(seq)}")
-
-    def audit_anchor(self, batch_num: int) -> Dict[str, Any]:
-        """GET /v1/audit/anchor/{num} — resolve batch → external anchor URL."""
-        return self._request("GET", f"/v1/audit/anchor/{int(batch_num)}")
-
-    @staticmethod
-    def verify_merkle_proof(leaf: str, root: str, proof: List[str]) -> bool:
-        """Verify a Merkle inclusion proof locally — no PAX call needed.
-
-        Sorted-pair SHA-256 over the RAW 32-byte digests (identical to the
-        server-side batcher). Each hex leaf/sibling is decoded to its raw
-        bytes, the pair is sorted by byte value, the raw bytes are concatenated
-        and hashed with SHA-256 — hashing the hex STRINGS instead gives the
-        wrong root. This is OpenZeppelin-style sorted-pair ordering but hashed
-        with SHA-256, NOT keccak256: stock ``MerkleProof.verify`` hashes with
-        keccak256 and will not match these roots. On-chain, verify with a
-        SHA-256 sorted-pair verifier (``sha256(abi.encodePacked(a, b))``).
-        """
-        import hashlib
-        h = bytes.fromhex(leaf)
-        for sibling in proof:
-            s = bytes.fromhex(sibling)
-            a, b = (h, s) if h <= s else (s, h)
-            h = hashlib.sha256(a + b).digest()
-        return h.hex() == root
-
-    def get_application(self, application_code: str) -> Dict[str, Any]:
-        """GET /v1/apply/{code} — check application review status."""
-        return self._request("GET", f"/v1/apply/{application_code}")
-
-    # ── Revenue / settle (v2.4+) ─────────────────────────────────────────────
-    def settle_self(self, *, address: str, asset: str = "USDT",
-                    network: str = "polygon", min_amount: float = 0) -> Dict[str, Any]:
-        """POST /v1/builders/me/settle — builder self-serve claim of accrued
-        execution_builder + acquisition_builder fees. Creates a withdrawal_state
-        row; existing pipeline delivers USDT to the provided address.
-        Requires api-key auth (uses the caller's user_id as builder identity).
-        """
+    # ── builder revenue ──────────────────────────────────────────────────────
+    def settle_self(self, *, address: str, asset: str = "USDT", network: str = "polygon",
+                    min_amount: float = 0) -> Any:
+        """POST /v1/builders/me/settle — claim accrued builder fees."""
         return self._request("POST", "/v1/builders/me/settle",
                              json_body={"address": address, "asset": asset,
                                         "network": network, "min_amount": min_amount})
 
-    def admin_settle_builder(self, user_id: str, *, address: str, asset: str = "USDT",
-                             network: str = "polygon", min_amount: float = 0,
-                             admin_key: Optional[str] = None) -> Dict[str, Any]:
-        """POST /v1/admin/builders/{user_id}/settle — admin claim of a specific
-        builder's earnings. Requires X-Admin-Key (pass via admin_key arg or
-        env ADMIN_HEALTH_TOKEN)."""
-        headers = {"X-Admin-Key": admin_key or os.environ.get("ADMIN_HEALTH_TOKEN", "")}
-        return self._request("POST", f"/v1/admin/builders/{user_id}/settle",
-                             json_body={"address": address, "asset": asset,
-                                        "network": network, "min_amount": min_amount},
-                             extra_headers=headers)
+    # ── public audit log (no auth) ───────────────────────────────────────────
+    def audit_status(self) -> Any:
+        """GET /v1/audit/status."""
+        return self._request("GET", "/v1/audit/status")
 
-    def admin_settle_creator(self, user_id: str, *, address: str, asset: str = "USDT",
-                             network: str = "polygon", min_amount: float = 0,
-                             admin_key: Optional[str] = None) -> Dict[str, Any]:
-        """POST /v1/admin/creators/{user_id}/settle — admin claim of a specific
-        market creator's FEE_MARKET_CREATOR earnings. Requires X-Admin-Key."""
-        headers = {"X-Admin-Key": admin_key or os.environ.get("ADMIN_HEALTH_TOKEN", "")}
-        return self._request("POST", f"/v1/admin/creators/{user_id}/settle",
-                             json_body={"address": address, "asset": asset,
-                                        "network": network, "min_amount": min_amount},
-                             extra_headers=headers)
+    def audit_latest_batch(self) -> Any:
+        """GET /v1/audit/batches/latest."""
+        return self._request("GET", "/v1/audit/batches/latest")
 
-    # ── Helpers ──────────────────────────────────────────────────────────────
+    def audit_batch(self, batch_num: int) -> Any:
+        """GET /v1/audit/batches/{n}."""
+        return self._request("GET", f"/v1/audit/batches/{int(batch_num)}")
+
+    def audit_event(self, seq: int) -> Any:
+        """GET /v1/audit/events/{seq} — includes ``canonical`` for hash recomputation."""
+        return self._request("GET", f"/v1/audit/events/{int(seq)}")
+
+    def audit_proof(self, seq: int) -> Any:
+        """GET /v1/audit/proof/{seq} — Merkle proof plus ``expected_proof_length``."""
+        return self._request("GET", f"/v1/audit/proof/{int(seq)}")
+
+    def audit_anchor(self, batch_num: int) -> Any:
+        """GET /v1/audit/anchor/{n} — external anchor for a batch."""
+        return self._request("GET", f"/v1/audit/anchor/{int(batch_num)}")
+
+    def verify_audit_event(self, seq: int, root: Optional[str] = None) -> Dict[str, Any]:
+        """Fetch event + proof for ``seq`` and run every offline check.
+
+        See ``pax_api.audit.verify_event``. Pass ``root`` (e.g. the anchored
+        root) for a check that does not rely on this API's own batch record.
+        """
+        event = self.audit_event(seq)["data"]
+        proof = self.audit_proof(seq)["data"]
+        return _audit.verify_event(event, proof, root=root)
+
+    verify_merkle_proof = staticmethod(_audit.verify_merkle_proof)
+    verify_event_hash = staticmethod(_audit.verify_event_hash)
+    expected_proof_length = staticmethod(_audit.expected_proof_length)
+
+    # ── lifecycle ────────────────────────────────────────────────────────────
     def close(self) -> None:
         self._session.close()
 

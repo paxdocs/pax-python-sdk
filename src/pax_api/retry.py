@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import random
 import time
-from typing import Callable, Optional, TypeVar
+from typing import Callable, Optional, Tuple, TypeVar
 
 T = TypeVar("T")
 
@@ -50,7 +50,7 @@ def sleep_with_retry_after(retry_after_header: Optional[str], attempt: int, cap:
 def run_with_retry(
     fn: Callable[[], T],
     max_attempts: int = 5,
-    retryable_statuses: tuple = (429, 500, 502, 504),
+    retryable_statuses: Tuple[int, ...] = (429, 500, 502, 504),
     on_retry: Optional[Callable[[int, Exception], None]] = None,
 ) -> T:
     """Execute ``fn`` with retry on transient errors.

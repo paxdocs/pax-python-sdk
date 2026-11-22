@@ -1,110 +1,160 @@
-"""Unit tests for PaxClient — uses `responses` to mock HTTP."""
+"""PaxClient transport tests (HTTP mocked with `responses`)."""
+
+import base64
+import hashlib
+import hmac
+import json
+from urllib.parse import urlsplit
 
 import pytest
 import responses
 
-from pax_api import PaxClient, PaxWrongEnvKeyError, PaxSandboxOnlyError, PaxValidationError
+from pax_api import PaxClient, PaxAuthError, PaxServerError, PaxValidationError
+
+BASE = "https://api.predictasiax.com"
+KEY = "sk_live_" + "b" * 40
 
 
-SANDBOX_BASE = "https://sandbox.predictasiax.com/api"
-PROD_BASE = "https://predictasiax.com/api"
-
-
-@pytest.fixture
-def sbx_client() -> PaxClient:
-    return PaxClient(api_key="sk_test_dummy", env="sandbox", max_retries=1)
-
-
-@responses.activate
-def test_env_selection_sandbox(sbx_client: PaxClient) -> None:
-    responses.add(responses.GET, f"{SANDBOX_BASE}/v1/health", json={"ok": True, "data": {}}, status=200)
-    sbx_client.get_health()
-    assert responses.calls[0].request.url.startswith(SANDBOX_BASE)
-
-
-@responses.activate
-def test_env_selection_prod() -> None:
-    c = PaxClient(api_key="sk_live_dummy", env="production", max_retries=1)
-    responses.add(responses.GET, f"{PROD_BASE}/v1/health", json={"ok": True, "data": {}}, status=200)
-    c.get_health()
-    assert responses.calls[0].request.url.startswith(PROD_BASE)
+def _gateway_verify(req) -> bool:
+    """Re-implement the gateway's HMAC check against the request on the wire."""
+    u = urlsplit(req.url)
+    path = u.path + ("?" + u.query if u.query else "")
+    body = req.body.decode() if isinstance(req.body, bytes) else (req.body or "")
+    h = req.headers
+    canonical = "\n".join([h["PAX-TIMESTAMP"], h["PAX-NONCE"], req.method.upper(), path, body])
+    exp = base64.b64encode(hmac.new(KEY.encode(), canonical.encode(), hashlib.sha256).digest()).decode()
+    return hmac.compare_digest(exp, h["PAX-SIGNATURE"])
 
 
 @responses.activate
-def test_api_key_header_sent(sbx_client: PaxClient) -> None:
-    responses.add(responses.GET, f"{SANDBOX_BASE}/v1/health", json={"ok": True}, status=200)
-    sbx_client.get_health()
-    assert responses.calls[0].request.headers.get("X-Api-Key") == "sk_test_dummy"
+def test_paths_have_single_v1_prefix() -> None:
+    responses.add(responses.GET, f"{BASE}/v1/health", json={"data": {"status": "ok"}})
+    PaxClient().get_health()
+    assert responses.calls[0].request.url == f"{BASE}/v1/health"
+
+
+@pytest.mark.parametrize("given", [BASE, BASE + "/", BASE + "/v1", BASE + "/v1/"])
+def test_base_url_normalised(given: str) -> None:
+    assert PaxClient(base_url=given).base_url == BASE
 
 
 @responses.activate
-def test_hmac_headers_sent_when_secret() -> None:
-    c = PaxClient(api_key="sk_live_ABC", secret="s" * 64, passphrase="p", env="production", max_retries=1)
-    responses.add(responses.GET, f"{PROD_BASE}/v1/health", json={"ok": True}, status=200)
-    c.get_health()
-    req = responses.calls[0].request
-    assert req.headers.get("POLY_ACCESS_KEY") == "sk_live_ABC"
-    assert req.headers.get("POLY_PASSPHRASE") == "p"
-    assert req.headers.get("POLY_TIMESTAMP")
-    assert req.headers.get("POLY_SIGNATURE")
+def test_api_key_sent_as_bearer() -> None:
+    responses.add(responses.GET, f"{BASE}/v1/balance", json={"ok": True, "data": {}})
+    PaxClient(api_key=KEY).get_balance()
+    h = responses.calls[0].request.headers
+    assert h["Authorization"] == f"Bearer {KEY}"
+    assert "X-Api-Key" not in h
 
 
 @responses.activate
-def test_wrong_env_key_raises(sbx_client: PaxClient) -> None:
-    responses.add(
-        responses.GET, f"{SANDBOX_BASE}/v1/health",
-        json={"ok": False, "error": {"code": "WRONG_ENV_KEY", "message": "wrong env"},
-              "meta": {"request_id": "req_abc"}},
-        status=401,
-    )
-    with pytest.raises(PaxWrongEnvKeyError) as exc_info:
-        sbx_client.get_health()
-    assert exc_info.value.code == "WRONG_ENV_KEY"
-    assert exc_info.value.request_id == "req_abc"
+def test_no_credentials_sends_no_auth() -> None:
+    responses.add(responses.GET, f"{BASE}/v1/audit/status", json={"ok": True, "data": {}})
+    PaxClient(api_key="anonymous").audit_status()
+    assert "Authorization" not in responses.calls[0].request.headers
 
 
 @responses.activate
-def test_sandbox_only_on_prod_faucet_raises() -> None:
-    c = PaxClient(api_key="sk_live_ABC", env="production", max_retries=1)
-    responses.add(
-        responses.POST, f"{PROD_BASE}/v1/sandbox/faucet",
-        json={"ok": False, "error": {"code": "SANDBOX_ONLY", "message": "sandbox only"},
-              "meta": {"request_id": "req_xyz"}},
-        status=404,
-    )
-    with pytest.raises(PaxSandboxOnlyError):
-        c.faucet()
+def test_hmac_headers_verify_like_gateway() -> None:
+    responses.add(responses.GET, f"{BASE}/v1/orders", json={"ok": True, "data": []})
+    responses.add(responses.POST, f"{BASE}/v1/orders", json={"ok": True, "data": {}})
+    c = PaxClient(api_key=KEY, key_id="api_0123456789ab")
+    c.get_orders(status="open", limit=5)
+    c.place_order("seed_politics_07db280cc82c", "yes", "0.42", "10")
+    for call in responses.calls:
+        h = call.request.headers
+        assert "Authorization" not in h
+        assert h["PAX-ADDRESS"] == "api_0123456789ab"
+        assert _gateway_verify(call.request)
+    assert urlsplit(responses.calls[0].request.url).query == "status=open&limit=5"
 
 
 @responses.activate
-def test_validation_error_includes_details(sbx_client: PaxClient) -> None:
-    responses.add(
-        responses.POST, f"{SANDBOX_BASE}/v1/markets",
-        json={"ok": False,
-              "error": {"code": "TEMPLATE_PARAMS_INVALID",
-                        "message": "Param asset not in allowed enum",
-                        "details": {"field": "asset", "allowed": ["BTC", "ETH"], "got": "DOGE"}},
-              "meta": {"request_id": "req_1"}},
-        status=400,
-    )
-    with pytest.raises(PaxValidationError) as exc_info:
-        sbx_client.create_market(template_id="crypto_price_binary_60s", params={"asset": "DOGE"})
-    assert exc_info.value.details["allowed"] == ["BTC", "ETH"]
-    assert exc_info.value.details["got"] == "DOGE"
-
-
-def test_client_requires_credentials() -> None:
-    with pytest.raises(ValueError, match="api_key or bearer_token"):
-        PaxClient()
-
-
-def test_secret_requires_passphrase() -> None:
-    with pytest.raises(ValueError, match="passphrase"):
-        PaxClient(api_key="k", secret="s" * 64)
+def test_retry_keeps_idempotency_key_and_client_order_id_but_refreshes_nonce() -> None:
+    responses.add(responses.POST, f"{BASE}/v1/orders", json={"error": {"code": "INTERNAL_ERROR"}}, status=502)
+    responses.add(responses.POST, f"{BASE}/v1/orders", json={"ok": True, "data": {"id": "o1"}})
+    c = PaxClient(api_key=KEY, key_id="api_0123456789ab", max_retries=3)
+    import pax_api.retry as r
+    orig = r.time.sleep
+    r.time.sleep = lambda s: None
+    try:
+        c.place_order("m1", "no", "0.30", "5")
+    finally:
+        r.time.sleep = orig
+    a, b = (call.request for call in responses.calls)
+    assert a.headers["Idempotency-Key"] == b.headers["Idempotency-Key"]
+    assert json.loads(a.body)["client_order_id"] == json.loads(b.body)["client_order_id"]
+    assert a.headers["PAX-NONCE"] != b.headers["PAX-NONCE"]
+    assert _gateway_verify(a) and _gateway_verify(b)
 
 
 @responses.activate
-def test_context_manager(sbx_client: PaxClient) -> None:
-    responses.add(responses.GET, f"{SANDBOX_BASE}/v1/health", json={"ok": True}, status=200)
-    with PaxClient(api_key="sk_test_dummy", env="sandbox", max_retries=1) as c:
-        c.get_health()
+def test_idempotency_key_matches_gateway_format() -> None:
+    import re
+    responses.add(responses.POST, f"{BASE}/v1/orders/cancel-all", json={"ok": True})
+    PaxClient(api_key=KEY).cancel_all_orders()
+    assert re.match(r"^[A-Za-z0-9_\-]{8,128}$", responses.calls[0].request.headers["Idempotency-Key"])
+
+
+def test_place_order_body_and_validation() -> None:
+    with pytest.raises(ValueError):
+        PaxClient(api_key=KEY).place_order("m1", "buy", "0.5", "1")
+
+
+@responses.activate
+def test_place_order_wire_shape() -> None:
+    responses.add(responses.POST, f"{BASE}/v1/orders", json={"ok": True})
+    PaxClient(api_key=KEY).place_order("m1", "YES", 0.5, 2, client_order_id="c-1", funding_mode="platform")
+    assert json.loads(responses.calls[0].request.body) == {
+        "market_id": "m1", "side": "yes", "price": "0.5", "size": "2",
+        "client_order_id": "c-1", "funding_mode": "platform",
+    }
+
+
+def test_rejects_legacy_secret_passphrase() -> None:
+    with pytest.raises(ValueError, match="key_id"):
+        PaxClient(api_key=KEY, secret="s", passphrase="p")
+
+
+def test_rejects_key_id_without_key_and_bad_prefix() -> None:
+    with pytest.raises(ValueError):
+        PaxClient(key_id="api_x")
+    with pytest.raises(ValueError):
+        PaxClient(api_key="not-a-key")
+
+
+@responses.activate
+def test_gateway_error_shapes() -> None:
+    responses.add(responses.GET, f"{BASE}/v1/balance",
+                  json={"error": {"code": "AUTH_REQUIRED", "message": "endpoint requires a credential"}},
+                  status=401)
+    with pytest.raises(PaxAuthError):
+        PaxClient().get_balance()
+
+
+@responses.activate
+def test_origin_error_shape() -> None:
+    responses.add(responses.GET, f"{BASE}/v1/markets/x1",
+                  json={"ok": False, "error": "missing-api-key"}, status=400)
+    with pytest.raises(PaxValidationError):
+        PaxClient().get_market("x1")
+
+
+@responses.activate
+def test_list_payload_passthrough() -> None:
+    responses.add(responses.GET, f"{BASE}/v1/markets/m1/price-history?range=7d", json=[{"probability": 0.5, "time": 1}])
+    assert PaxClient().get_price_history("m1", range="7d") == [{"probability": 0.5, "time": 1}]
+
+
+@responses.activate
+def test_non_retryable_500_after_attempts() -> None:
+    for _ in range(2):
+        responses.add(responses.GET, f"{BASE}/v1/health", json={"error": {"code": "X"}}, status=500)
+    import pax_api.retry as r
+    orig = r.time.sleep
+    r.time.sleep = lambda s: None
+    try:
+        with pytest.raises(PaxServerError):
+            PaxClient(max_retries=2).get_health()
+    finally:
+        r.time.sleep = orig

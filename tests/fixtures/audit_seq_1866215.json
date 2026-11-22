@@ -1,0 +1,49 @@
+{
+ "event": {
+  "event_id": "370f57ab-335f-48a0-812f-05a5eed36ca9",
+  "seq": 1866215,
+  "event_type": "fast_round.settled",
+  "prev_event_hash": "4705bb42cb42e1779420b76facb958ffdcd873de3ec3032be956ec11cbdb324e",
+  "event_hash": "eb1e5785d23a2c0eb480c26cbab4d364048de88e8570d83d35ff282bc74f498e",
+  "payload": {
+   "is_tie": false,
+   "result": "NO",
+   "round_id": "fast-eth-1m-round-246728",
+   "end_price": "1716.7338821052451",
+   "market_id": "fast-eth-1m",
+   "price_diff": "0.56580241",
+   "start_price": "1717.2996845137295"
+  },
+  "idempotency_key": "settle_lock_fast-eth-1m_fast-eth-1m-round-246728",
+  "created_at_ms": 1795361992495,
+  "emitter": "fast_settle:2",
+  "schema_version": 1,
+  "batch_id": "9b21dc37-55a3-4e36-a28e-4137e6e018bd",
+  "batch_seq": 2,
+  "canonical": "{\"seq\": 1866215, \"emitter\": \"fast_settle:2\", \"payload\": {\"is_tie\": false, \"result\": \"NO\", \"round_id\": \"fast-eth-1m-round-246728\", \"end_price\": 1716.7338821052451, \"market_id\": \"fast-eth-1m\", \"price_diff\": 0.5658024084843873, \"start_price\": 1717.2996845137295}, \"event_id\": \"370f57ab-335f-48a0-812f-05a5eed36ca9\", \"created_at\": \"2026-11-22T15:39:52.495180Z\", \"event_type\": \"fast_round.settled\", \"schema_version\": 1, \"idempotency_key\": \"settle_lock_fast-eth-1m_fast-eth-1m-round-246728\"}",
+  "hash_recipe": "event_hash = sha256_hex(utf8(prev_event_hash + canonical)); prev_event_hash is the 64-char lowercase hex text of the previous event (64 zeros for seq 1); canonical is returned verbatim."
+ },
+ "proof": {
+  "seq": 1866215,
+  "event_hash": "eb1e5785d23a2c0eb480c26cbab4d364048de88e8570d83d35ff282bc74f498e",
+  "batch": {
+   "batch_num": 60341,
+   "merkle_root": "b8e762d10ca0eb1907ca58d6b5dd1c8dd4317dad3a2ea210b5fcc8e42ba9e58f",
+   "first_seq": 1866213,
+   "last_seq": 1866230,
+   "anchored_at_ms": 1795362000244,
+   "anchor_target": "r2:pax-audit-batches/pax-audit/batches/60341.json",
+   "anchor_public_url": "https://api.predictasiax.com/v1/audit/anchor/60341/raw"
+  },
+  "merkle_proof": [
+   "cfac17a355e7e3df7f858fb63bf69be456475b5f5de516d59c16390cfaa998f2",
+   "624416042a316fee363441988d6b3e5c7e04e8a8dce3850d7e6fe5d2f10fe710",
+   "4e46081241400753d22dccb4fd6ee248b41064174d34914d148f5ff045dc4b55",
+   "e5ce22b8cf8c9c669eab2f1d73528c113f1f8c8a208fcb600b50f4697d7f67d8",
+   "5162c46b6f23e0104f3b73f6cd1eb02cad8bbb61f179736988f08d8b3ed6b127"
+  ],
+  "leaf_index": 2,
+  "leaf_count": 18,
+  "expected_proof_length": 5
+ }
+}

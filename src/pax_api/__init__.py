@@ -4,31 +4,30 @@ Web3-native prediction market REST + WebSocket API client.
 Homepage: https://predictasiax.com/developer
 Docs: https://docs.predictasiax.com
 
-Quick start (anonymous sandbox mint in 30 sec):
+Quick start:
     >>> from pax_api import PaxClient
-    >>> boot = PaxClient(api_key="anonymous")
-    >>> key = boot.mint_sandbox_key(org_name="my-app")
-    >>> print(key["api_key"])   # sk_live_..., shown ONCE — save it
-    >>> client = PaxClient(api_key=key["api_key"])
-    >>> client.list_markets(category="crypto", limit=10)
+    >>> PaxClient().audit_status()                      # public, no key
+    >>> key = PaxClient().mint_sandbox_key(org_name="my-app")
+    >>> pax = PaxClient(api_key=key["data"]["api_key"])  # Authorization: Bearer
+    >>> pax.get_balance()
 
-For HMAC signing (production trading bots):
-    >>> client = PaxClient(
-    ...     api_key="sk_live_...",
-    ...     secret="<hex-secret>",
-    ...     passphrase="<passphrase>",
-    ... )
-    >>> client.place_order(market_id="m_...", outcome_id="yes",
-    ...                    side="buy", order_type="market", size="100")
+HMAC request signing (the key never leaves your machine):
+    >>> pax = PaxClient(api_key="sk_live_...", key_id="api_...")
+    >>> pax.place_order(market_id="...", side="yes", price="0.42", size="10")
 
-Environment model: sandbox is a *tier* on the key (tier=self_serve, $10/$100
-caps), not a separate host. Same prefix, same URL — promote to production by
-upgrading the key's tier.
+Offline audit verification:
+    >>> PaxClient().verify_audit_event(1866215)["ok"]
 """
 
-__version__ = "2.5.1"
+__version__ = "3.0.0"
 
 from pax_api.client import PaxClient  # noqa: E402
+from pax_api.audit import (  # noqa: E402
+    expected_proof_length,
+    verify_event,
+    verify_event_hash,
+    verify_merkle_proof,
+)
 from pax_api.ws_client import PaxWSClient  # noqa: E402
 from pax_api.errors import (  # noqa: E402
     PaxError,
@@ -56,5 +55,9 @@ __all__ = [
     "PaxReadOnlyModeError",
     "PaxSandboxOnlyError",
     "PaxWrongEnvKeyError",
+    "expected_proof_length",
+    "verify_event",
+    "verify_event_hash",
+    "verify_merkle_proof",
     "__version__",
 ]

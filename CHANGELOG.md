@@ -1,0 +1,28 @@
+# Changelog
+
+## 3.0.0 — 2026-11-22
+
+2.x could not authenticate against the gateway. This release aligns the SDK with what `https://api.predictasiax.com` actually serves.
+
+### Fixed
+- Base URL is the origin `https://api.predictasiax.com`. 2.x set it to `.../v1` and then added `/v1` again, so every call went to `/v1/v1/...` (404). A `base_url` ending in `/v1` is now normalised.
+- API keys are sent as `Authorization: Bearer sk_live_...`. 2.x sent `X-Api-Key`, which the gateway ignores.
+- HMAC signing now matches the gateway: `PAX-ADDRESS` (key id), `PAX-TIMESTAMP` (seconds), `PAX-NONCE`, `PAX-SIGNATURE` = base64 HMAC-SHA256 keyed with the full `sk_live_` key over `timestamp\nnonce\nMETHOD\npath_with_query\nbody`. Fresh nonce and timestamp per attempt.
+- One `Idempotency-Key` per logical call, reused by every retry. 2.x generated a new key on each retry attempt, so a retried POST could execute twice.
+- `place_order` sends the fields the gateway requires (`side` yes/no, `price`, `size`, `client_order_id`); `client_order_id` is generated once per call when omitted.
+- Every method now targets a route the gateway serves (see Changed / Removed).
+
+### Security
+- `verify_merkle_proof(leaf, root, proof, expected_length)` now requires the expected proof length and 32-byte hex elements. Without it, an interior node plus a shortened proof verified as a leaf (second-preimage).
+- New `verify_event_hash` recomputes `sha256(prev_event_hash + canonical)` from `GET /v1/audit/events/{seq}`; new `verify_event` / `PaxClient.verify_audit_event` run all checks.
+
+### Changed
+- Credentials: `PaxClient(api_key=...)`, `PaxClient(api_key=..., key_id=...)` for HMAC, or `PaxClient(bearer_token=...)`. No credentials is allowed for public endpoints. `secret` / `passphrase` raise a `ValueError` explaining the migration.
+- `get_account` → `get_balance` (`/v1/balance`); also `get_portfolio`, `get_positions` (`/v1/positions`), `get_orders` (`/v1/orders`), `get_order_history` (`/v1/orders/history`).
+- `get_orderbook(market_id)` → `/v1/markets/{id}/orderbook`; `get_candles` → `get_price_history(market_id, range)` → `/v1/markets/{id}/price-history`.
+- `create_market` → `POST /v1/composer/markets` with the composer fields.
+- `cancel_orders_batch` → `cancel_all_orders(market_id=None)` (`POST /v1/orders/cancel-all`).
+- `mint_sandbox_key(org_name, contact_handle=None)` (was `contact_email`, ignored by the gateway).
+
+### Removed (no gateway route)
+- `get_trades`, `get_own_trades`, `create_api_key`, `list_api_keys`, `revoke_api_key`, `admin_settle_builder`, `admin_settle_creator`.

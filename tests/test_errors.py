@@ -1,6 +1,5 @@
 """Unit tests for error mapping."""
 
-import pytest
 
 from pax_api.errors import (
     PaxAuthError,

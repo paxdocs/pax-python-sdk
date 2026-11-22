@@ -1,17 +1,26 @@
-"""HMAC signing helpers — Polymarket-compatible 5-header pattern.
+"""HMAC request signing for the PAX API gateway.
 
-Signature construction:
-    message = timestamp_ms + method_upper + path + body
-    signature = base64(HMAC-SHA256(secret, message))
+The gateway (``https://api.predictasiax.com``) accepts three credentials:
 
-Headers sent:
-    POLY_ACCESS_KEY: <key_id>
-    POLY_TIMESTAMP:  <ms epoch>
-    POLY_PASSPHRASE: <passphrase>
-    POLY_SIGNATURE:  <base64 sig>
+1. ``Authorization: Bearer sk_live_...`` — the API key itself (default).
+2. HMAC request signing — four ``PAX-*`` headers, no Authorization header.
+3. ``Authorization: Bearer <session/OAuth token>``.
 
-Server rejects with 401 INVALID_SIGNATURE if timestamp is more than
-±30 seconds from server clock. Sync your machine via NTP.
+HMAC scheme (what the gateway verifies):
+
+    canonical = timestamp + "\\n" + nonce + "\\n" + METHOD + "\\n" + path_with_query + "\\n" + body
+    signature = base64(HMAC-SHA256(key=api_key, msg=canonical))
+
+    PAX-ADDRESS:   <key id, e.g. api_0123456789ab>
+    PAX-TIMESTAMP: <unix seconds>            accepted window: +/-300 s
+    PAX-NONCE:     <random, single use>      remembered for 600 s per key
+    PAX-SIGNATURE: <base64 signature>
+
+``api_key`` is the full ``sk_live_...`` string shown once at mint time;
+``path_with_query`` is the request path as sent on the wire, including the
+``/v1`` prefix and the query string (e.g. ``/v1/orders?status=open``);
+``body`` is the exact request body bytes (empty string when there is none).
+A fresh timestamp and nonce are required for every attempt, including retries.
 """
 
 from __future__ import annotations
@@ -19,48 +28,45 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import secrets
 import time
 from typing import Dict, Optional
 
 
+def build_canonical(timestamp: str, nonce: str, method: str, path_with_query: str, body: str) -> str:
+    """Return the exact string the gateway signs (exposed for debugging)."""
+    return "\n".join([str(timestamp), nonce, method.upper(), path_with_query, body or ""])
+
+
 def sign_request(
     method: str,
-    path: str,
+    path_with_query: str,
     body: str,
     key_id: str,
-    secret: str,
-    passphrase: str,
-    timestamp_ms: Optional[int] = None,
+    api_key: str,
+    timestamp: Optional[int] = None,
+    nonce: Optional[str] = None,
 ) -> Dict[str, str]:
-    """Build the 5 POLY_* headers for an HMAC-signed request.
+    """Build the four ``PAX-*`` HMAC headers for one request attempt.
 
     Args:
-        method: HTTP method (GET/POST/DELETE/etc.). Case-normalized to upper.
-        path: URL path INCLUDING leading slash and query string, e.g.
-            ``/v1/markets?category=crypto``.
-        body: Raw request body as string (empty string for GET/DELETE
-            without body). Must be the exact bytes sent on the wire.
-        key_id: Your ``sk_live_*`` key ID.
-        secret: HMAC secret (hex string) obtained at key mint time.
-        passphrase: Passphrase obtained at key mint time.
-        timestamp_ms: Override timestamp for testing. Defaults to now.
-
-    Returns:
-        Dict of 5 headers to merge into the request.
+        method: HTTP method; upper-cased before signing.
+        path_with_query: Path including ``/v1`` and the query string.
+        body: Raw body exactly as sent (``""`` when there is none).
+        key_id: The key's id (``api_...``), sent as ``PAX-ADDRESS``.
+        api_key: The full ``sk_live_...`` key, used as the HMAC key.
+        timestamp: Unix seconds override (tests only).
+        nonce: Nonce override (tests only). Never reuse a nonce.
     """
-    ts = str(timestamp_ms if timestamp_ms is not None else int(time.time() * 1000))
-    method_u = method.upper()
-    message = ts + method_u + path + (body or "")
-    digest = hmac.new(secret.encode("utf-8"), message.encode("utf-8"), hashlib.sha256).digest()
-    signature = base64.b64encode(digest).decode("ascii")
+    if not key_id or not api_key:
+        raise ValueError("HMAC signing needs both key_id (api_...) and api_key (sk_live_...)")
+    ts = str(int(timestamp if timestamp is not None else time.time()))
+    n = nonce or secrets.token_hex(16)
+    msg = build_canonical(ts, n, method, path_with_query, body)
+    digest = hmac.new(api_key.encode("utf-8"), msg.encode("utf-8"), hashlib.sha256).digest()
     return {
-        "POLY_ACCESS_KEY": key_id,
-        "POLY_TIMESTAMP": ts,
-        "POLY_PASSPHRASE": passphrase,
-        "POLY_SIGNATURE": signature,
+        "PAX-ADDRESS": key_id,
+        "PAX-TIMESTAMP": ts,
+        "PAX-NONCE": n,
+        "PAX-SIGNATURE": base64.b64encode(digest).decode("ascii"),
     }
-
-
-def build_message(method: str, path: str, body: str, timestamp_ms: int) -> str:
-    """Return the canonical signing message (exposed for debugging)."""
-    return f"{timestamp_ms}{method.upper()}{path}{body or ''}"

@@ -22,7 +22,7 @@ import time
 from typing import Any, Callable, Dict, Iterable, List, Optional
 
 try:
-    import websocket  # type: ignore
+    import websocket
 except ImportError as e:
     raise ImportError(
         "PaxWSClient requires the 'websocket-client' package. Install with: pip install pax-api[ws] "

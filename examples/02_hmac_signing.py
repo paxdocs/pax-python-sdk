@@ -1,46 +1,19 @@
-"""HMAC-signed trade example — matches Polymarket's request-signing pattern.
+"""HMAC-signed trading: the key signs requests and never travels on the wire.
 
-Use HMAC when: high-frequency trading bots, high-value account protection,
-or when you want per-request signature verification.
-
-Run:
-    export PAX_LIVE_KEY="sk_live_..."
-    export PAX_SECRET="<64-hex secret>"
-    export PAX_PASSPHRASE="<passphrase>"
-    python 02_hmac_signing.py
+    export PAX_API_KEY="sk_live_..."   # shown once at mint time
+    export PAX_KEY_ID="api_..."        # the key's id
 """
 
 import os
 
-from pax_api import PaxClient
+from pax_api import PaxClient, PaxError
 
-pax = PaxClient(
-    api_key=os.environ["PAX_LIVE_KEY"],
-    secret=os.environ["PAX_SECRET"],
-    passphrase=os.environ["PAX_PASSPHRASE"],
-    env="production",
-)
+pax = PaxClient(api_key=os.environ["PAX_API_KEY"], key_id=os.environ["PAX_KEY_ID"])
 
-# Every request now signed automatically with POLY_* headers.
-markets = pax.list_markets(category="crypto", limit=3)
-for m in markets["data"]:
-    print(m["market_id"], m["title"])
-
-acct = pax.get_account()
-print("Balance:", acct["data"]["balance_free"], acct["data"]["asset"])
-
-# Idempotent order — retry-safe via client_order_id
+print("balance:", pax.get_balance())
 try:
-    order = pax.place_order(
-        market_id="m_...",  # from list_markets
-        outcome_id="yes",
-        side="buy",
-        order_type="limit",
-        size="10",
-        price="0.55",
-        client_order_id="my-bot-order-2026-08-10-001",
-    )
-    print("Order:", order["data"]["order_id"], order["data"]["status"])
-except Exception as e:
-    # PaxReadOnlyModeError, PaxValidationError, PaxRateLimitError all subclass PaxError
-    print("Order failed:", type(e).__name__, e)
+    order = pax.place_order(market_id="hadjar-f1-2026", side="yes", price="0.02", size="1")
+    print("order:", order)
+    print("open:", pax.get_orders(status="open"))
+except PaxError as e:
+    print(f"[{e.code}] {e.message}")

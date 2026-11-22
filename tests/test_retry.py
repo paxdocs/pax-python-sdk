@@ -1,6 +1,5 @@
 """Unit tests for retry + backoff logic."""
 
-import time
 from unittest.mock import patch
 
 import pytest
