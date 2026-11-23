@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from decimal import Decimal, InvalidOperation
 import re
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
@@ -90,6 +91,56 @@ def verify_event_hash(event: Mapping[str, Any]) -> bool:
     return digest == str(expected).lower()
 
 
+_BOUND_FIELDS = ("seq", "event_type", "payload", "event_id", "emitter", "schema_version", "idempotency_key")
+
+
+def _fields_match_canonical(event: Mapping[str, Any]) -> bool:
+    """True when every bound top-level field equals its value inside ``canonical``."""
+    canonical = event.get("canonical")
+    if not isinstance(canonical, str):
+        return False
+    try:
+        c = json.loads(canonical, parse_float=Decimal, parse_int=Decimal)
+    except ValueError:
+        return False
+    if not isinstance(c, dict):
+        return False
+    for f in _BOUND_FIELDS:
+        if f not in event:
+            continue
+        if f not in c or _norm(c[f]) != _norm(event[f]):
+            return False
+    return True
+
+
+def _norm(v: Any) -> Any:
+    """Value-equality form: numbers compare by exact decimal value.
+
+    The API serves numbers that exceed double precision as decimal strings (lossless),
+    while ``canonical`` keeps them as JSON numbers, so ``"1716.7338821052451"`` and
+    ``1716.7338821052451`` are the same value. Everything else compares exactly.
+    """
+    if isinstance(v, bool) or v is None:
+        return v
+    if isinstance(v, Decimal):
+        return ("n", v.normalize())
+    if isinstance(v, (int, float)):
+        return ("n", Decimal(repr(v)).normalize())
+    if isinstance(v, str):
+        try:
+            d = Decimal(v)
+            if d.is_finite():
+                return ("n", d.normalize())
+        except (InvalidOperation, ValueError):
+            pass
+        return ("s", v)
+    if isinstance(v, Mapping):
+        return {str(k): _norm(x) for k, x in v.items()}
+    if isinstance(v, (list, tuple)):
+        return [_norm(x) for x in v]
+    return v
+
+
 def verify_event(event: Mapping[str, Any], proof: Mapping[str, Any], root: Optional[str] = None) -> Dict[str, Any]:
     """Run all three checks for one event.
 
@@ -106,6 +157,10 @@ def verify_event(event: Mapping[str, Any], proof: Mapping[str, Any], root: Optio
     batch = proof.get("batch") or {}
     seq: Any = event.get("seq")
     checks["event_hash"] = verify_event_hash(event)
+    # The hash only proves `canonical`; the fields a caller actually reads (event_type,
+    # payload, ...) must be the ones `canonical` commits to, or a server could serve an
+    # honest canonical next to a different payload.
+    checks["fields_match_canonical"] = _fields_match_canonical(event)
     checks["same_event"] = (
         proof.get("seq") == seq and str(proof.get("event_hash", "")).lower() == str(event.get("event_hash", "")).lower()
     )
@@ -123,6 +178,17 @@ def verify_event(event: Mapping[str, Any], proof: Mapping[str, Any], root: Optio
         str(event.get("event_hash", "")), root or str(batch.get("merkle_root", "")), merkle_proof, exp_len
     )
     failed = [k for k, v in checks.items() if not v]
+    if event.get("canonical_withheld"):
+        # Public view of an event that names an account: identifiers are redacted and
+        # canonical is withheld. Merkle inclusion still verifies; content cannot.
+        return {
+            "ok": False,
+            "checks": checks,
+            "leaf_count": leaf_count,
+            "expected_proof_length": exp_len,
+            "reason": "canonical withheld for this event (account identifiers redacted); "
+                      "only Merkle inclusion was checked. Fetch it with the key of the account it names to verify content.",
+        }
     return {
         "ok": not failed,
         "checks": checks,

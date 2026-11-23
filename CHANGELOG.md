@@ -1,5 +1,14 @@
 # Changelog
 
+## 3.0.1 — 2026-11-23
+
+### Security
+- `base_url` must be `https://`. `http://` is accepted only for a loopback host (`localhost`, `127.0.0.1`, `::1`), because the API key is sent on every request. Anything else raises `ValueError`.
+- `PaxWSClient` accepts only `wss://` URLs (`ws://` for loopback only).
+- Response bodies are read with a 10 MiB cap (`MAX_RESPONSE_BYTES`); a larger body raises `PaxError` with code `RESPONSE_TOO_LARGE` instead of being buffered in full.
+- `verify_event` adds a `fields_match_canonical` check: `seq`, `event_type`, `payload`, `event_id`, `emitter`, `schema_version` and `idempotency_key` in the response must equal the values inside the hashed `canonical`. The hash alone only proved `canonical`, not the fields a caller reads. Numbers are compared by exact decimal value, because the API returns numbers beyond double precision as decimal strings.
+- When the API withholds `canonical` (public view of an event that names an account), `verify_event` returns `ok: False` with a reason saying only Merkle inclusion was checked.
+
 ## 3.0.0 — 2026-11-22
 
 2.x could not authenticate against the gateway. This release aligns the SDK with what `https://api.predictasiax.com` actually serves.

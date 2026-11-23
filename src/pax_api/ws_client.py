@@ -20,6 +20,7 @@ import logging
 import threading
 import time
 from typing import Any, Callable, Dict, Iterable, List, Optional
+from urllib.parse import urlsplit
 
 try:
     import websocket
@@ -39,6 +40,21 @@ _ENV_URLS = {
 }
 
 _log = logging.getLogger("pax_api.ws")
+
+
+
+def _require_secure_ws(url: str) -> str:
+    """Only ``wss://`` is accepted; ``ws://`` is allowed for a loopback host only.
+
+    The AUTH frame carries the credential, so a plaintext socket would expose it.
+    """
+    parts = urlsplit(url)
+    host = (parts.hostname or "").lower()
+    if parts.scheme == "wss" and parts.netloc:
+        return url
+    if parts.scheme == "ws" and (host in ("localhost", "127.0.0.1", "::1") or host.endswith(".localhost")):
+        return url
+    raise ValueError("WebSocket url must use wss:// (ws:// is accepted only for localhost); got %r" % url)
 
 
 class PaxWSClient:
@@ -69,7 +85,7 @@ class PaxWSClient:
     ) -> None:
         self.api_key = api_key
         self.locale = locale
-        self.url = url or _ENV_URLS.get(env.lower()) or _ENV_URLS["production"]
+        self.url = _require_secure_ws(url or _ENV_URLS.get(env.lower()) or _ENV_URLS["production"])
         self.reconnect = reconnect
         self.backoff_min = backoff_min
         self.backoff_max = backoff_max

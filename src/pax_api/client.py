@@ -18,16 +18,16 @@ from __future__ import annotations
 import json as _json
 import secrets
 from typing import Any, Dict, List, Mapping, Optional, Sequence
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, urlencode, urlsplit
 
 import requests
 
 from pax_api import audit as _audit
 from pax_api.auth import sign_request
-from pax_api.errors import build_error
+from pax_api.errors import PaxError, build_error
 from pax_api.retry import run_with_retry
 
-__version__ = "3.0.0"  # keep in sync with __init__.py + pyproject.toml
+__version__ = "3.0.1"  # keep in sync with __init__.py + pyproject.toml
 
 DEFAULT_BASE_URL = "https://api.predictasiax.com"
 DEFAULT_TIMEOUT = 30.0
@@ -36,11 +36,31 @@ _API_KEY_PREFIXES = ("sk_live_", "sk_test_", "pax_")
 _MUTATING = ("POST", "PUT", "PATCH", "DELETE")
 
 
+MAX_RESPONSE_BYTES = 10 * 1024 * 1024  # 10 MiB
+
+
+def _is_loopback(host: Optional[str]) -> bool:
+    h = (host or "").lower().strip("[]")
+    return h in ("localhost", "127.0.0.1", "::1") or h.endswith(".localhost")
+
+
 def _normalize_base_url(url: str) -> str:
+    """Strip a trailing ``/v1`` and refuse plaintext transport.
+
+    The API key travels in every request, so ``http://`` is only accepted for a
+    loopback host (local development against a stub server).
+    """
     u = url.strip().rstrip("/")
     if u.endswith("/v1"):
         u = u[: -len("/v1")]
-    return u
+    parts = urlsplit(u)
+    if parts.scheme == "https" and parts.netloc:
+        return u
+    if parts.scheme == "http" and _is_loopback(parts.hostname):
+        return u
+    raise ValueError(
+        "base_url must use https:// (http:// is accepted only for localhost); got %r" % url
+    )
 
 
 def _seg(value: str) -> str:
@@ -144,11 +164,27 @@ class PaxClient:
             headers=h,
             timeout=self.timeout,
             allow_redirects=False,
+            stream=True,
         )
+        # Bounded read: a hostile or broken upstream cannot make the client buffer an
+        # unbounded body (the default would read it all into memory before parsing).
+        raw = bytearray()
         try:
-            payload: Any = resp.json()
+            for chunk in resp.iter_content(chunk_size=65536):
+                raw.extend(chunk)
+                if len(raw) > MAX_RESPONSE_BYTES:
+                    raise PaxError(
+                        "RESPONSE_TOO_LARGE",
+                        "response body exceeds %d bytes" % MAX_RESPONSE_BYTES,
+                        resp.status_code,
+                    )
+        finally:
+            resp.close()
+        text = raw.decode(resp.encoding or "utf-8", errors="replace")
+        try:
+            payload: Any = _json.loads(text) if text else None
         except ValueError:
-            payload = {"ok": False, "error": {"code": "MALFORMED_RESPONSE", "message": resp.text[:300]}}
+            payload = {"ok": False, "error": {"code": "MALFORMED_RESPONSE", "message": text[:300]}}
 
         is_error_envelope = isinstance(payload, dict) and (
             payload.get("ok") is False or (resp.status_code >= 400 and "error" in payload)

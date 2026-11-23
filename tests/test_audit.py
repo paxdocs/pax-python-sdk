@@ -96,3 +96,31 @@ def test_full_verification_rejects_truncated_proof_and_wrong_root() -> None:
     proof = dict(FIXTURE["proof"], merkle_proof=FIXTURE["proof"]["merkle_proof"][:-1])
     assert verify_event(FIXTURE["event"], proof)["ok"] is False
     assert verify_event(FIXTURE["event"], FIXTURE["proof"], root="0" * 64)["ok"] is False
+
+
+# ── 3.0.1: served fields must equal what canonical commits to ───────────────
+def test_tampered_payload_fails_binding():
+    ev = json.loads(json.dumps(FIXTURE["event"]))
+    ev["payload"]["result"] = "YES" if ev["payload"].get("result") != "YES" else "NO"
+    res = verify_event(ev, FIXTURE["proof"])
+    assert res["ok"] is False
+    assert res["checks"]["event_hash"] is True
+    assert res["checks"]["fields_match_canonical"] is False
+
+
+def test_lossless_number_strings_still_bind():
+    ev = json.loads(json.dumps(FIXTURE["event"]))
+    canon = json.loads(ev["canonical"])
+    for k, v in canon["payload"].items():
+        if isinstance(v, float):
+            ev["payload"][k] = repr(v)
+    assert verify_event(ev, FIXTURE["proof"])["ok"] is True
+
+
+def test_withheld_canonical_is_not_ok():
+    ev = json.loads(json.dumps(FIXTURE["event"]))
+    ev["canonical"] = None
+    ev["canonical_withheld"] = True
+    res = verify_event(ev, FIXTURE["proof"])
+    assert res["ok"] is False and "withheld" in res["reason"]
+    assert res["checks"]["merkle"] is True

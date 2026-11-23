@@ -158,3 +158,31 @@ def test_non_retryable_500_after_attempts() -> None:
             PaxClient(max_retries=2).get_health()
     finally:
         r.time.sleep = orig
+
+
+# ── 3.0.1: transport hardening ──────────────────────────────────────────────
+def test_plain_http_base_url_rejected():
+    with pytest.raises(ValueError):
+        PaxClient(base_url="http://api.predictasiax.com")
+
+
+def test_http_loopback_allowed():
+    assert PaxClient(base_url="http://localhost:8787/v1").base_url == "http://localhost:8787"
+
+
+@responses.activate
+def test_response_body_cap():
+    from pax_api.client import MAX_RESPONSE_BYTES
+    from pax_api.errors import PaxError
+    responses.add(responses.GET, f"{BASE}/v1/health", body=b"x" * (MAX_RESPONSE_BYTES + 1),
+                  content_type="application/json")
+    with pytest.raises(PaxError) as e:
+        PaxClient().get_health()
+    assert e.value.code == "RESPONSE_TOO_LARGE"
+
+
+def test_ws_plaintext_rejected():
+    from pax_api.ws_client import PaxWSClient
+    with pytest.raises(ValueError):
+        PaxWSClient(url="ws://predictasiax.com/ws")
+    assert PaxWSClient(url="ws://localhost:9000/ws").url == "ws://localhost:9000/ws"
