@@ -6,8 +6,14 @@ Wraps ``websocket-client`` with:
     - Per-type event dispatch via callbacks
     - Heartbeat handled by underlying lib
 
+Private events need a sign-in token. The API key is never sent on the socket: the
+client mints a single-use token over HTTPS (``POST /v1/ws/token``) before every
+connect and reconnect. With an HMAC key or OAuth token pass
+``token_provider=lambda: client.create_ws_token()["data"]["token"]``.
+
 Example:
     >>> ws = PaxWSClient(api_key="sk_live_...")
+    >>> ws.on("user_orders_update", lambda evt: print("order:", evt))
     >>> ws.on("fast_tick", lambda evt: print("tick:", evt))
     >>> ws.subscribe(["fast_tick", "trade_executed"])
     >>> ws.run_forever()
@@ -61,8 +67,12 @@ class PaxWSClient:
     """PAX WebSocket client with auto-reconnect + typed event dispatch.
 
     Args:
-        api_key: Optional sk_live_ key for AUTH after connect (unlocks
-            private channels: account, deposit, security_alert, etc.).
+        api_key: Optional API key. Used over HTTPS only, to mint a single-use
+            sign-in token for each connect; never sent on the socket.
+        token_provider: Optional callable returning a fresh sign-in token
+            (``POST /v1/ws/token``). Called on every connect and reconnect;
+            takes precedence over ``api_key``.
+        api_base_url: REST base for minting tokens from ``api_key``.
         env: "production" (default) or "sandbox". Overridden by ``url``.
         url: Full ``wss://...`` URL (overrides env).
         locale: BCP-47 tag for i18n rendering (e.g. "zh-CN"). Auto-sent post-connect.
@@ -82,8 +92,12 @@ class PaxWSClient:
         backoff_min: float = 1.0,
         backoff_max: float = 60.0,
         subscribe_on_connect: Optional[List[str]] = None,
+        token_provider: Optional[Callable[[], str]] = None,
+        api_base_url: str = "https://api.predictasiax.com",
     ) -> None:
         self.api_key = api_key
+        self.api_base_url = api_base_url
+        self._token_provider = token_provider or (self._mint_with_api_key if api_key else None)
         self.locale = locale
         self.url = _require_secure_ws(url or _ENV_URLS.get(env.lower()) or _ENV_URLS["production"])
         self.reconnect = reconnect
@@ -115,11 +129,20 @@ class PaxWSClient:
         self._send({"method": "UNSUBSCRIBE", "params": list(channels)})
 
     def auth(self, token: Optional[str] = None) -> None:
-        """Send AUTH command. Uses ``token`` if given, else self.api_key."""
-        tok = token or self.api_key
+        """Send AUTH. Uses ``token`` if given, else a fresh one from token_provider / api_key."""
+        tok = token or (self._token_provider() if self._token_provider else None)
         if not tok:
-            raise ValueError("No auth token provided (pass token or set api_key on client)")
+            raise ValueError("No auth token provided (pass token, token_provider or api_key)")
         self._send({"method": "AUTH", "token": tok})
+
+    def _mint_with_api_key(self) -> str:
+        from pax_api.client import PaxClient  # local import: client does not import ws_client
+
+        resp = PaxClient(api_key=self.api_key, base_url=self.api_base_url).create_ws_token()
+        tok = ((resp or {}).get("data") or {}).get("token") if isinstance(resp, dict) else None
+        if not tok:
+            raise RuntimeError("ws token mint returned no token")
+        return tok
 
     def set_locale(self, locale: str) -> None:
         self.locale = locale
@@ -166,8 +189,14 @@ class PaxWSClient:
         def on_open(ws: "websocket.WebSocketApp") -> None:
             self._backoff_current = self.backoff_min
             _log.info("WS connected: %s", self.url)
-            if self.api_key:
-                self._send({"method": "AUTH", "token": self.api_key})
+            if self._token_provider:
+                try:
+                    tok = self._token_provider()
+                except Exception as e:  # noqa: BLE001
+                    _log.warning("WS sign-in token unavailable: %s", e)
+                    tok = None
+                if tok:
+                    self._send({"method": "AUTH", "token": tok})
             if self.locale:
                 self._send({"method": "LOCALE", "locale": self.locale})
             if self._subscribe_on_connect:

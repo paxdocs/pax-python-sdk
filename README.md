@@ -98,7 +98,19 @@ verify_merkle_proof(proof["event_hash"], proof["batch"]["merkle_root"],
 
 ## WebSocket streams
 
-See `examples/03_websocket.py` and `PaxWSClient`.
+```python
+from pax_api import PaxWSClient
+
+ws = PaxWSClient(api_key="sk_live_...", subscribe_on_connect=["fast_tick"])
+ws.on("user_orders_update", lambda evt: print("order", evt))   # your account's order events
+ws.run_forever()
+```
+
+Before every connect and reconnect the client calls `POST /v1/ws/token` (scope
+`orders:read`) and sends the single-use token in `AUTH`; the API key itself is never
+sent on the socket. With an HMAC key or OAuth token, pass
+`token_provider=lambda: pax.create_ws_token()["data"]["token"]`. See
+`examples/03_websocket.py`.
 
 ## Error handling
 

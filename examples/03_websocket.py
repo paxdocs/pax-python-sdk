@@ -20,6 +20,7 @@ ws = PaxWSClient(
 
 # Register handlers per event type
 ws.on("fast_tick",         lambda evt: print(f"tick {evt.get('items', [])}"))
+ws.on("user_orders_update", lambda evt: print(f"order {evt.get('event')} {evt}"))
 ws.on("trade_executed",    lambda evt: print(f"trade {evt.get('trade_id')} {evt.get('side')} {evt.get('size')} @ {evt.get('price')}"))
 ws.on("account",           lambda evt: print(f"balance now {evt.get('balance_free')}"))
 ws.on("fast_round_settled", lambda evt: print(f"settled {evt.get('market_id')} → {evt.get('winning_outcome_id')}"))

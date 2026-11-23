@@ -27,7 +27,7 @@ from pax_api.auth import sign_request
 from pax_api.errors import PaxError, build_error
 from pax_api.retry import run_with_retry
 
-__version__ = "3.0.1"  # keep in sync with __init__.py + pyproject.toml
+__version__ = "3.1.0"  # keep in sync with __init__.py + pyproject.toml
 
 DEFAULT_BASE_URL = "https://api.predictasiax.com"
 DEFAULT_TIMEOUT = 30.0
@@ -267,6 +267,16 @@ class PaxClient:
     def get_positions(self) -> Any:
         """GET /v1/positions."""
         return self._request("GET", "/v1/positions")
+
+    def create_ws_token(self) -> Any:
+        """POST /v1/ws/token — single-use WebSocket sign-in token (scope orders:read).
+
+        Valid 15 minutes, works once. Send it as ``{"method":"AUTH","token":...}`` on
+        wss://predictasiax.com/ws; the socket is then bound to this credential's
+        account and receives its order events (``user_orders_update``). Response:
+        ``{"ok": true, "data": {"token", "expires_in", "expires_at_ms"}}``.
+        """
+        return self._request("POST", "/v1/ws/token", json_body={})
 
     def get_orders(self, **params: Any) -> Any:
         """GET /v1/orders — the caller's orders (e.g. ``status="open"``)."""

@@ -19,7 +19,7 @@ Offline audit verification:
     >>> PaxClient().verify_audit_event(1866215)["ok"]
 """
 
-__version__ = "3.0.1"
+__version__ = "3.1.0"
 
 from pax_api.client import PaxClient  # noqa: E402
 from pax_api.audit import (  # noqa: E402

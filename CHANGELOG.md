@@ -1,5 +1,14 @@
 # Changelog
 
+## 3.1.0 — 2026-11-23
+
+### Added
+- `PaxClient.create_ws_token()` — `POST /v1/ws/token`, a single-use WebSocket sign-in token (15 min, scope `orders:read`).
+- `PaxWSClient(token_provider=...)`, called on every connect and reconnect; `api_base_url` for the token endpoint.
+
+### Fixed
+- `PaxWSClient(api_key=...)` sent the API key itself in `AUTH`, which the server rejected (and which put the key on the socket). It now mints a sign-in token over HTTPS for each connect; the key is never sent on the socket. A reconnect gets a new token (tokens work once).
+
 ## 3.0.1 — 2026-11-23
 
 ### Security
