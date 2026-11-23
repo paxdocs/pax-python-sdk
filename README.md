@@ -55,13 +55,13 @@ signature = base64(HMAC-SHA256(key = the full sk_live_ key, msg = canonical))
 ```python
 pax = PaxClient(api_key="sk_live_...", key_id="api_...")
 
-order = pax.place_order(market_id="hadjar-f1-2026", side="yes", price="0.05", size="10")
+order = pax.place_order(market_id="hadjar-f1-2026", side="yes", price="0.05", size="20")
 pax.get_orders(status="open")
 pax.cancel_order(order_id)
 pax.cancel_all_orders(market_id="hadjar-f1-2026")
 
 pax.place_orders_batch([
-    {"market_id": "hadjar-f1-2026", "side": "yes", "price": "0.04", "size": "5"},
+    {"market_id": "hadjar-f1-2026", "side": "yes", "price": "0.04", "size": "25"},
     {"market_id": "hadjar-f1-2026", "side": "no",  "price": "0.90", "size": "5"},
 ])
 ```

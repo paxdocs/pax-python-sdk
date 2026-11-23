@@ -12,7 +12,7 @@ pax = PaxClient(api_key=os.environ["PAX_API_KEY"], key_id=os.environ["PAX_KEY_ID
 
 print("balance:", pax.get_balance())
 try:
-    order = pax.place_order(market_id="hadjar-f1-2026", side="yes", price="0.02", size="1")
+    order = pax.place_order(market_id="hadjar-f1-2026", side="yes", price="0.02", size="50")
     print("order:", order)
     print("open:", pax.get_orders(status="open"))
 except PaxError as e:
