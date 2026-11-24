@@ -54,6 +54,8 @@ def _normalize_base_url(url: str) -> str:
     if u.endswith("/v1"):
         u = u[: -len("/v1")]
     parts = urlsplit(u)
+    if parts.username is not None or parts.password is not None:
+        raise ValueError("base_url may not carry credentials; got a URL with user info")
     if parts.scheme == "https" and parts.netloc:
         return u
     if parts.scheme == "http" and _is_loopback(parts.hostname):
@@ -186,10 +188,22 @@ class PaxClient:
         except ValueError:
             payload = {"ok": False, "error": {"code": "MALFORMED_RESPONSE", "message": text[:300]}}
 
+        if 300 <= resp.status_code < 400:
+            # Redirects are not followed (the credential would go with them); a 3xx is not
+            # a result either, so it must not come back to the caller as data.
+            raise PaxError(
+                "UNEXPECTED_REDIRECT",
+                "HTTP %d redirect refused" % resp.status_code,
+                resp.status_code,
+            )
+        # An envelope carrying only an error (no data, ok not true) is an error whatever
+        # the status code says.
         is_error_envelope = isinstance(payload, dict) and (
-            payload.get("ok") is False or (resp.status_code >= 400 and "error" in payload)
+            payload.get("ok") is False
+            or (resp.status_code >= 400 and "error" in payload)
+            or (payload.get("error") is not None and payload.get("ok") is not True and "data" not in payload)
         )
-        if resp.status_code >= 400 or is_error_envelope:
+        if resp.status_code >= 400 or resp.status_code < 200 or is_error_envelope:
             if not isinstance(payload, dict):
                 payload = {"ok": False, "error": {"code": "HTTP_%d" % resp.status_code, "message": str(payload)[:300]}}
             retry_after = resp.headers.get("Retry-After")

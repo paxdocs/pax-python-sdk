@@ -151,9 +151,14 @@ def verify_event(event: Mapping[str, Any], proof: Mapping[str, Any], root: Optio
             pass the externally anchored root for an independent check.
 
     Returns:
-        ``{"ok": bool, "checks": {...}, "reason": str | None}``.
+        ``{"ok": bool, "checks": {...}, "reason": str | None, "root_source": "proof" | "provided",
+        "independent": bool}``. ``independent`` is true only when ``root`` was passed.
     """
     checks: Dict[str, bool] = {}
+    # A root read from the proof response only shows the API agrees with itself; a root the
+    # caller supplies (the externally anchored one) is what makes the check independent.
+    root_source = "provided" if root else "proof"
+    prov = {"root_source": root_source, "independent": root_source == "provided"}
     batch = proof.get("batch") or {}
     seq: Any = event.get("seq")
     checks["event_hash"] = verify_event_hash(event)
@@ -170,7 +175,7 @@ def verify_event(event: Mapping[str, Any], proof: Mapping[str, Any], root: Optio
         exp_len = expected_proof_length(leaf_count)
         checks["seq_in_batch"] = first <= int(seq) <= last
     except (KeyError, TypeError, ValueError):
-        return {"ok": False, "checks": checks, "reason": "proof.batch is missing first_seq/last_seq"}
+        return {"ok": False, "checks": checks, "reason": "proof.batch is missing first_seq/last_seq", **prov}
     server_len = proof.get("expected_proof_length")
     checks["server_length_agrees"] = server_len is None or int(server_len) == exp_len
     merkle_proof: List[str] = list(proof.get("merkle_proof") or [])
@@ -188,6 +193,7 @@ def verify_event(event: Mapping[str, Any], proof: Mapping[str, Any], root: Optio
             "expected_proof_length": exp_len,
             "reason": "canonical withheld for this event (account identifiers redacted); "
                       "only Merkle inclusion was checked. Fetch it with the key of the account it names to verify content.",
+            **prov,
         }
     return {
         "ok": not failed,
@@ -195,4 +201,47 @@ def verify_event(event: Mapping[str, Any], proof: Mapping[str, Any], root: Optio
         "leaf_count": leaf_count,
         "expected_proof_length": exp_len,
         "reason": ("failed: " + ", ".join(failed)) if failed else None,
+        **prov,
+    }
+
+
+def verify_chain(events: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+    """Check that a range of events forms one unbroken hash chain.
+
+    Seqs must be contiguous, each ``prev_event_hash`` must equal the previous event's
+    ``event_hash``, and every ``event_hash`` must recompute. ``verify_event`` checks one
+    event against itself and its proof and cannot see a deleted or reordered
+    predecessor; this can, over the range passed. Events may be in any order.
+
+    Returns:
+        ``{"ok", "count", "first_seq", "last_seq", "breaks": [{"seq", "problem"}]}`` where
+        problem is ``seq_gap``, ``prev_hash_mismatch``, ``event_hash_invalid`` or ``duplicate_seq``.
+    """
+    try:
+        ordered = sorted(events, key=lambda e: int(e.get("seq")))  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return {"ok": False, "count": len(events), "first_seq": None, "last_seq": None,
+                "breaks": [{"seq": None, "problem": "seq_invalid"}]}
+    breaks: List[Dict[str, Any]] = []
+    for k, e in enumerate(ordered):
+        seq = int(e.get("seq"))  # type: ignore[arg-type]
+        if not verify_event_hash(e):
+            breaks.append({"seq": seq, "problem": "event_hash_invalid"})
+        if k == 0:
+            continue
+        p = ordered[k - 1]
+        pseq = int(p.get("seq"))  # type: ignore[arg-type]
+        if seq == pseq:
+            breaks.append({"seq": seq, "problem": "duplicate_seq"})
+            continue
+        if seq != pseq + 1:
+            breaks.append({"seq": seq, "problem": "seq_gap"})
+        elif str(e.get("prev_event_hash", "")).lower() != str(p.get("event_hash", "")).lower():
+            breaks.append({"seq": seq, "problem": "prev_hash_mismatch"})
+    return {
+        "ok": bool(ordered) and not breaks,
+        "count": len(ordered),
+        "first_seq": int(ordered[0]["seq"]) if ordered else None,
+        "last_seq": int(ordered[-1]["seq"]) if ordered else None,
+        "breaks": breaks,
     }

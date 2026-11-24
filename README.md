@@ -84,8 +84,10 @@ from pax_api import PaxClient, verify_event, verify_merkle_proof, expected_proof
 pax = PaxClient()
 result = pax.verify_audit_event(1866215)
 print(result["ok"], result["checks"])
-# checks: event_hash (sha256(prev_event_hash + canonical)), same_event,
-#         seq_in_batch, server_length_agrees, merkle (incl. proof length)
+# checks: event_hash (sha256(prev_event_hash + canonical)), fields_match_canonical,
+#         same_event, seq_in_batch, server_length_agrees, merkle (incl. proof length)
+# result["root_source"] is "proof" or "provided"; result["independent"] is True only
+# when you passed the anchored root
 
 # Low level
 proof = pax.audit_proof(1866215)["data"]
@@ -96,6 +98,16 @@ verify_merkle_proof(proof["event_hash"], proof["batch"]["merkle_root"],
 
 `verify_merkle_proof` requires `expected_length`: a proof with any other number of siblings is rejected, so an interior node cannot pass as a leaf. A root read from the same API proves internal consistency; for an independent check pass the anchored root (`pax.audit_anchor(batch_num)`) as `root=`.
 
+Chain continuity over a range (catches a deleted, reordered or substituted event that a single-event check cannot see):
+
+```python
+from pax_api import verify_chain
+
+events = [pax.audit_event(seq)["data"] for seq in range(100, 103)]
+r = verify_chain(events)
+# r["ok"], r["breaks"] = [{"seq": ..., "problem": "seq_gap" | "prev_hash_mismatch" | "event_hash_invalid" | "duplicate_seq"}]
+```
+
 ## WebSocket streams
 
 ```python
@@ -103,13 +115,17 @@ from pax_api import PaxWSClient
 
 ws = PaxWSClient(api_key="sk_live_...", subscribe_on_connect=["fast_tick"])
 ws.on("user_orders_update", lambda evt: print("order", evt))   # your account's order events
+ws.on_error(lambda err: print("ws error", err))  # socket errors; WS_AUTH_DENIED / WS_FORCE_LOGOUT
 ws.run_forever()
 ```
 
 Before every connect and reconnect the client calls `POST /v1/ws/token` (scope
 `orders:read`) and sends the single-use token in `AUTH`; the API key itself is never
 sent on the socket. With an HMAC key or OAuth token, pass
-`token_provider=lambda: pax.create_ws_token()["data"]["token"]`. See
+`token_provider=lambda: pax.create_ws_token()["data"]["token"]`. A refused or revoked
+sign-in reaches `on_error` as a `PaxError` (`WS_AUTH_DENIED`, `WS_FORCE_LOGOUT`) instead of
+leaving private channels silently quiet. `api_base_url` must be `https://` (cleartext only
+for a loopback host) and may not carry credentials. See
 `examples/03_websocket.py`.
 
 ## Error handling

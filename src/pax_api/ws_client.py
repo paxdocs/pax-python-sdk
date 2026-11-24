@@ -63,6 +63,9 @@ def _require_secure_ws(url: str) -> str:
     raise ValueError("WebSocket url must use wss:// (ws:// is accepted only for localhost); got %r" % url)
 
 
+_AUTH_FAILURE_TYPES = frozenset(("auth_denied", "force_logout"))
+
+
 class PaxWSClient:
     """PAX WebSocket client with auto-reconnect + typed event dispatch.
 
@@ -95,8 +98,13 @@ class PaxWSClient:
         token_provider: Optional[Callable[[], str]] = None,
         api_base_url: str = "https://api.predictasiax.com",
     ) -> None:
+        from pax_api.client import _normalize_base_url  # client does not import ws_client
+
         self.api_key = api_key
-        self.api_base_url = api_base_url
+        # The API key is sent here to mint sign-in tokens: same rule as PaxClient(base_url=...)
+        # (https://, cleartext only for loopback, no credentials in the URL). Checked up front
+        # so a bad value fails at construction rather than on the first reconnect.
+        self.api_base_url = _normalize_base_url(api_base_url)
         self._token_provider = token_provider or (self._mint_with_api_key if api_key else None)
         self.locale = locale
         self.url = _require_secure_ws(url or _ENV_URLS.get(env.lower()) or _ENV_URLS["production"])
@@ -106,6 +114,7 @@ class PaxWSClient:
         self._subscribe_on_connect: List[str] = list(subscribe_on_connect or [])
         self._handlers: Dict[str, List[Callable[[Dict[str, Any]], None]]] = {}
         self._catch_all: List[Callable[[Dict[str, Any]], None]] = []
+        self._error_handlers: List[Callable[[Exception], None]] = []
         self._ws: Optional["websocket.WebSocketApp"] = None
         self._thread: Optional[threading.Thread] = None
         self._stop = threading.Event()
@@ -119,6 +128,22 @@ class PaxWSClient:
     def on_any(self, handler: Callable[[Dict[str, Any]], None]) -> None:
         """Register a catch-all handler for every incoming event."""
         self._catch_all.append(handler)
+
+    def on_error(self, handler: Callable[[Exception], None]) -> None:
+        """Register a handler for socket errors and refused or revoked sign-ins.
+
+        A refused sign-in (``auth_denied``) or a revoked one (``force_logout``) arrives as a
+        :class:`~pax_api.errors.PaxError` with code ``WS_AUTH_DENIED`` / ``WS_FORCE_LOGOUT``;
+        without this, private channels would just go quiet while the socket stays open.
+        """
+        self._error_handlers.append(handler)
+
+    def _emit_error(self, err: Exception) -> None:
+        for h in self._error_handlers:
+            try:
+                h(err)
+            except Exception as e:  # noqa: BLE001
+                _log.exception("error handler raised: %s", e)
 
     # ── client → server commands ────────────────────────────────────────────
     def subscribe(self, channels: Iterable[str]) -> None:
@@ -214,6 +239,17 @@ class PaxWSClient:
                     cb(evt)
                 except Exception as e:  # noqa: BLE001
                     _log.exception("catch-all handler raised: %s", e)
+            if evt_type in _AUTH_FAILURE_TYPES:
+                from pax_api.errors import PaxError
+
+                code = evt.get("code") if isinstance(evt.get("code"), str) else evt_type
+                revoked = evt_type == "force_logout"
+                self._emit_error(PaxError(
+                    "WS_FORCE_LOGOUT" if revoked else "WS_AUTH_DENIED",
+                    "WebSocket sign-in %s: %s" % ("revoked" if revoked else "refused", code),
+                    0,
+                    response_json=evt,
+                ))
             if isinstance(evt_type, str):
                 for cb in self._handlers.get(evt_type, ()):
                     try:
@@ -223,6 +259,7 @@ class PaxWSClient:
 
         def on_error(ws: "websocket.WebSocketApp", err: Any) -> None:
             _log.warning("WS error: %s", err)
+            self._emit_error(err if isinstance(err, Exception) else RuntimeError(str(err)))
 
         def on_close(ws: "websocket.WebSocketApp", code: Any, reason: Any) -> None:
             _log.info("WS closed code=%s reason=%s", code, reason)

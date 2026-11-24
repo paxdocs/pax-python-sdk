@@ -1,5 +1,17 @@
 # Changelog
 
+## 3.2.0 — 2026-11-24
+
+### Added
+- `verify_chain(events)`: checks that a range of events forms one unbroken chain (contiguous seqs, each `prev_event_hash` equal to the previous `event_hash`, every `event_hash` recomputes). Reports `seq_gap`, `prev_hash_mismatch`, `event_hash_invalid` and `duplicate_seq`.
+- `verify_event` / `verify_audit_event` results carry `root_source` (`"proof"` or `"provided"`) and `independent`. A root taken from the proof response only shows the API agrees with itself; pass the anchored root for an independent check.
+- `PaxWSClient.on_error(handler)`: socket errors, and refused (`auth_denied`) or revoked (`force_logout`) sign-ins as `PaxError` with code `WS_AUTH_DENIED` / `WS_FORCE_LOGOUT`. Previously these frames went only to `on(...)` handlers and private channels could go quiet while the socket stayed open.
+
+### Fixed
+- A 3xx response (redirects are not followed) was returned to the caller as data. It now raises `UNEXPECTED_REDIRECT`.
+- A 2xx response whose body is only an `error` object (no `data`, `ok` not true) was returned as data; it now raises.
+- `base_url` and `PaxWSClient(api_base_url=...)` refuse a URL with user info. `api_base_url`, where the API key is sent to mint sign-in tokens, is now validated at construction with the same rule as `base_url` (`https://`, cleartext only for loopback).
+
 ## 3.1.0 — 2026-11-23
 
 ### Added
