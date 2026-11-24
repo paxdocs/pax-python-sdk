@@ -1,5 +1,12 @@
 # Changelog
 
+## 3.2.1 — 2026-11-24
+
+### Security
+- `verify_event_hash`, `verify_event`, `verify_audit_event` and `verify_chain` refuse a `canonical` that repeats a key in any object (and `NaN`/`Infinity`, which are not JSON). Python's `json.loads` keeps the last copy of a repeated key while other parsers keep the first, so the same hashed bytes could be read two ways; `canonical` must now have exactly one reading.
+- `fields_match_canonical` compares by type as well as value. A served string matches only the identical string in `canonical`, a number only a number of the same exact decimal value, and `true`/`false`/`null` only themselves. Before, any numeric-looking string compared equal to a number (`"1234"`, `1234` and `"1.234e3"` were one value), including in identity fields such as `event_id`. The one allowance left is inside `payload`, where a number in `canonical` may be served as its plain decimal string (no exponent), because the API returns numbers a double cannot hold exactly that way.
+- `verify_event_hash` requires `seq` to be the same number in the event and in `canonical` (a string `seq` no longer passes).
+
 ## 3.2.0 — 2026-11-24
 
 ### Added

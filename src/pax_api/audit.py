@@ -82,63 +82,130 @@ def verify_event_hash(event: Mapping[str, Any]) -> bool:
     expected = event.get("event_hash")
     if not (_is_hex32(prev) and _is_hex32(expected) and isinstance(canonical, str)):
         return False
-    try:
-        if int(json.loads(canonical).get("seq")) != int(event.get("seq")):  # type: ignore[arg-type]
-            return False
-    except (ValueError, TypeError, AttributeError):
+    c = _parse_canonical(canonical)
+    if not isinstance(c, dict) or not _exact_equal(c.get("seq"), event.get("seq")):
         return False
     digest = hashlib.sha256((str(prev).lower() + canonical).encode("utf-8")).hexdigest()
     return digest == str(expected).lower()
+
+
+
+
+class _CanonicalError(ValueError):
+    pass
+
+
+def _reject_duplicates(pairs: List[Any]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for k, v in pairs:
+        if k in out:
+            raise _CanonicalError("duplicate key in canonical: %r" % (k,))
+        out[k] = v
+    return out
+
+
+def _reject_constant(name: str) -> Any:
+    raise _CanonicalError("non-JSON number in canonical: " + name)
+
+
+def _parse_canonical(canonical: str) -> Any:
+    """Parse ``canonical`` strictly; ``None`` when it does not have exactly one reading.
+
+    A repeated key in any object is refused: JSON parsers disagree on which copy wins, so
+    two auditors could read different content out of the same hashed bytes. ``NaN`` and
+    ``Infinity`` (not JSON) are refused too. Numbers are kept as exact ``Decimal``s.
+    """
+    try:
+        return json.loads(
+            canonical,
+            object_pairs_hook=_reject_duplicates,
+            parse_float=Decimal,
+            parse_int=Decimal,
+            parse_constant=_reject_constant,
+        )
+    except ValueError:
+        return None
+
+
+# A served decimal string that may stand for a JSON number in ``canonical``: plain decimal
+# notation only (no exponent, no leading "+" or ".", no surrounding space).
+_PLAIN_DECIMAL = re.compile(r"^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$")
+
+
+def _is_number(v: Any) -> bool:
+    return isinstance(v, (int, float, Decimal)) and not isinstance(v, bool)
+
+
+def _num_equal(a: Any, b: Any) -> bool:
+    try:
+        da = a if isinstance(a, Decimal) else Decimal(repr(a) if isinstance(a, float) else a)
+        db = b if isinstance(b, Decimal) else Decimal(repr(b) if isinstance(b, float) else b)
+        return da.is_finite() and db.is_finite() and da == db
+    except (InvalidOperation, ValueError, TypeError):
+        return False
+
+
+def _value_equal(c: Any, v: Any, lossless_numbers: bool) -> bool:
+    """``c`` (from canonical) and ``v`` (as served) are the same JSON value.
+
+    Types must match: a string equals only the identical string, a number only a number of
+    the same exact value, ``true``/``false``/``null`` only themselves, and objects and arrays
+    member by member. With ``lossless_numbers`` (inside ``payload`` only) a canonical number
+    may also be served as its plain decimal string, because the API returns numbers a double
+    cannot hold exactly that way. The reverse (a canonical string served as a number) never
+    matches.
+    """
+    if c is None or isinstance(c, bool):
+        return v is c
+    if _is_number(c):
+        if _is_number(v):
+            return _num_equal(c, v)
+        if lossless_numbers and isinstance(v, str) and _PLAIN_DECIMAL.match(v):
+            return _num_equal(c, Decimal(v))
+        return False
+    if isinstance(c, str):
+        return isinstance(v, str) and v == c
+    if isinstance(c, dict):
+        return (
+            isinstance(v, Mapping)
+            and set(c.keys()) == set(str(k) for k in v.keys())
+            and all(_value_equal(c[k], v[k], lossless_numbers) for k in c)
+        )
+    if isinstance(c, list):
+        return (
+            isinstance(v, (list, tuple))
+            and len(v) == len(c)
+            and all(_value_equal(x, y, lossless_numbers) for x, y in zip(c, v))
+        )
+    return False
+
+
+def _exact_equal(c: Any, v: Any) -> bool:
+    return _value_equal(c, v, lossless_numbers=False)
 
 
 _BOUND_FIELDS = ("seq", "event_type", "payload", "event_id", "emitter", "schema_version", "idempotency_key")
 
 
 def _fields_match_canonical(event: Mapping[str, Any]) -> bool:
-    """True when every bound top-level field equals its value inside ``canonical``."""
+    """True when every bound top-level field equals its value inside ``canonical``.
+
+    ``canonical`` must parse to exactly one reading (no repeated keys). Top-level fields
+    must match in type and value; inside ``payload`` a canonical number may be served as its
+    plain decimal string (see ``_value_equal``).
+    """
     canonical = event.get("canonical")
     if not isinstance(canonical, str):
         return False
-    try:
-        c = json.loads(canonical, parse_float=Decimal, parse_int=Decimal)
-    except ValueError:
-        return False
+    c = _parse_canonical(canonical)
     if not isinstance(c, dict):
         return False
     for f in _BOUND_FIELDS:
         if f not in event:
             continue
-        if f not in c or _norm(c[f]) != _norm(event[f]):
+        if f not in c or not _value_equal(c[f], event[f], lossless_numbers=(f == "payload")):
             return False
     return True
-
-
-def _norm(v: Any) -> Any:
-    """Value-equality form: numbers compare by exact decimal value.
-
-    The API serves numbers that exceed double precision as decimal strings (lossless),
-    while ``canonical`` keeps them as JSON numbers, so ``"1716.7338821052451"`` and
-    ``1716.7338821052451`` are the same value. Everything else compares exactly.
-    """
-    if isinstance(v, bool) or v is None:
-        return v
-    if isinstance(v, Decimal):
-        return ("n", v.normalize())
-    if isinstance(v, (int, float)):
-        return ("n", Decimal(repr(v)).normalize())
-    if isinstance(v, str):
-        try:
-            d = Decimal(v)
-            if d.is_finite():
-                return ("n", d.normalize())
-        except (InvalidOperation, ValueError):
-            pass
-        return ("s", v)
-    if isinstance(v, Mapping):
-        return {str(k): _norm(x) for k, x in v.items()}
-    if isinstance(v, (list, tuple)):
-        return [_norm(x) for x in v]
-    return v
 
 
 def verify_event(event: Mapping[str, Any], proof: Mapping[str, Any], root: Optional[str] = None) -> Dict[str, Any]:
