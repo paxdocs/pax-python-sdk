@@ -27,7 +27,7 @@ from pax_api.auth import sign_request
 from pax_api.errors import PaxError, build_error
 from pax_api.retry import run_with_retry
 
-__version__ = "3.2.2"  # keep in sync with __init__.py + pyproject.toml
+__version__ = "3.2.3"  # keep in sync with __init__.py + pyproject.toml
 
 DEFAULT_BASE_URL = "https://api.predictasiax.com"
 DEFAULT_TIMEOUT = 30.0

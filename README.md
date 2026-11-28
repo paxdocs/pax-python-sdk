@@ -85,9 +85,12 @@ pax = PaxClient()
 result = pax.verify_audit_event(1866215)
 print(result["ok"], result["checks"])
 # checks: event_hash (sha256(prev_event_hash + canonical)), fields_match_canonical,
-#         same_event, seq_in_batch, server_length_agrees, merkle (incl. proof length)
+#         same_event, seq_in_batch, position_in_batch, server_length_agrees,
+#         merkle (incl. proof length)
 # result["root_source"] is "proof" or "provided"; result["independent"] is True only
 # when you passed the anchored root
+# result["unauthenticated_fields"]: served fields nothing verifiable commits to
+# (batch_id, hash_recipe); identify a batch by batch_num / first_seq / last_seq
 
 # Low level
 proof = pax.audit_proof(1866215)["data"]

@@ -186,6 +186,12 @@ def _exact_equal(c: Any, v: Any) -> bool:
 
 _BOUND_FIELDS = ("seq", "event_type", "payload", "event_id", "emitter", "schema_version", "idempotency_key")
 
+# Served fields nothing verifiable commits to: not ``canonical``, not the Merkle root, not the
+# anchored batch. ``batch_id`` is the server's internal label for the batch (the anchor names it
+# by ``batch_num`` and ``first_seq``/``last_seq``); ``hash_recipe`` is descriptive text.
+# ``verify_event`` reports which of them were served as ``unauthenticated_fields``.
+_UNAUTHENTICATED_FIELDS = ("batch_id", "hash_recipe")
+
 
 _ISO_RE = re.compile(
     r"^([0-9]{4})-([0-9]{2})-([0-9]{2})[T ]([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.([0-9]{1,9}))?(Z|[+-][0-9]{2}:?[0-9]{2})$"
@@ -267,13 +273,20 @@ def verify_event(
 
     Returns:
         ``{"ok": bool, "checks": {...}, "reason": str | None, "root_source": "proof" | "provided",
-        "independent": bool}``. ``independent`` is true only when ``root`` was passed.
+        "independent": bool, "unauthenticated_fields": [str]}``. ``independent`` is true only
+        when ``root`` was passed. ``unauthenticated_fields`` lists served fields nothing
+        verifiable commits to (``batch_id``, ``hash_recipe``): ``ok`` says nothing about them, so
+        identify the batch by ``batch_num`` / ``first_seq`` / ``last_seq`` instead of ``batch_id``.
     """
     checks: Dict[str, bool] = {}
     # A root read from the proof response only shows the API agrees with itself; a root the
     # caller supplies (the externally anchored one) is what makes the check independent.
     root_source = "provided" if root else "proof"
-    prov = {"root_source": root_source, "independent": root_source == "provided"}
+    prov: Dict[str, Any] = {
+        "root_source": root_source,
+        "independent": root_source == "provided",
+        "unauthenticated_fields": [f for f in _UNAUTHENTICATED_FIELDS if event.get(f) is not None],
+    }
     batch: Mapping[str, Any] = proof.get("batch") or {}
     anchored = root if isinstance(root, Mapping) else None
     root_hex: Optional[str] = str(anchored.get("merkle_root", "")) if anchored is not None else (
@@ -303,6 +316,17 @@ def verify_event(
     leaf_count = last - first + 1
     exp_len = expected_proof_length(leaf_count)
     checks["seq_in_batch"] = _is_int(seq) and first <= seq <= last
+    # batch_seq is the event's 0-based position in its batch (the sealer stores the ordinal of
+    # seq in the sealed range), so seq and the batch bounds fix it; a served batch_seq or proof
+    # leaf_index that disagrees places the event somewhere else in the batch.
+    pos: Optional[int] = seq - first if _is_int(seq) else None
+    batch_seq: Any = event.get("batch_seq")
+    leaf_index: Any = proof.get("leaf_index")
+    checks["position_in_batch"] = (
+        pos is not None
+        and (batch_seq is None or (_is_int(batch_seq) and batch_seq == pos))
+        and (leaf_index is None or (_is_int(leaf_index) and leaf_index == pos))
+    )
     server_len = proof.get("expected_proof_length")
     checks["server_length_agrees"] = server_len is None or (_is_int(server_len) and server_len == exp_len)
     merkle_proof: List[str] = list(proof.get("merkle_proof") or [])
