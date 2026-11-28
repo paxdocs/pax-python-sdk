@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import json as _json
 import secrets
-from typing import Any, Dict, List, Mapping, Optional, Sequence
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Union
 from urllib.parse import quote, urlencode, urlsplit
 
 import requests
@@ -27,7 +27,7 @@ from pax_api.auth import sign_request
 from pax_api.errors import PaxError, build_error
 from pax_api.retry import run_with_retry
 
-__version__ = "3.1.0"  # keep in sync with __init__.py + pyproject.toml
+__version__ = "3.2.2"  # keep in sync with __init__.py + pyproject.toml
 
 DEFAULT_BASE_URL = "https://api.predictasiax.com"
 DEFAULT_TIMEOUT = 30.0
@@ -56,6 +56,9 @@ def _normalize_base_url(url: str) -> str:
     parts = urlsplit(u)
     if parts.username is not None or parts.password is not None:
         raise ValueError("base_url may not carry credentials; got a URL with user info")
+    # Request paths are appended to base_url as text: a query or fragment would swallow them.
+    if parts.query or parts.fragment or "?" in u or "#" in u:
+        raise ValueError("base_url may not carry a query or fragment; got %r" % url)
     if parts.scheme == "https" and parts.netloc:
         return u
     if parts.scheme == "http" and _is_loopback(parts.hostname):
@@ -63,6 +66,13 @@ def _normalize_base_url(url: str) -> str:
     raise ValueError(
         "base_url must use https:// (http:// is accepted only for localhost); got %r" % url
     )
+
+
+def _index(value: Any, name: str, minimum: int) -> int:
+    """A path segment that must be an integer (``bool`` and ``float`` are refused, not coerced)."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+        raise ValueError("%s must be an integer >= %d; got %r" % (name, minimum, value))
+    return value
 
 
 def _seg(value: str) -> str:
@@ -418,25 +428,26 @@ class PaxClient:
 
     def audit_batch(self, batch_num: int) -> Any:
         """GET /v1/audit/batches/{n}."""
-        return self._request("GET", f"/v1/audit/batches/{int(batch_num)}")
+        return self._request("GET", f"/v1/audit/batches/{_index(batch_num, 'batch_num', 0)}")
 
     def audit_event(self, seq: int) -> Any:
         """GET /v1/audit/events/{seq} — includes ``canonical`` for hash recomputation."""
-        return self._request("GET", f"/v1/audit/events/{int(seq)}")
+        return self._request("GET", f"/v1/audit/events/{_index(seq, 'seq', 1)}")
 
     def audit_proof(self, seq: int) -> Any:
         """GET /v1/audit/proof/{seq} — Merkle proof plus ``expected_proof_length``."""
-        return self._request("GET", f"/v1/audit/proof/{int(seq)}")
+        return self._request("GET", f"/v1/audit/proof/{_index(seq, 'seq', 1)}")
 
     def audit_anchor(self, batch_num: int) -> Any:
         """GET /v1/audit/anchor/{n} — external anchor for a batch."""
-        return self._request("GET", f"/v1/audit/anchor/{int(batch_num)}")
+        return self._request("GET", f"/v1/audit/anchor/{_index(batch_num, 'batch_num', 0)}")
 
-    def verify_audit_event(self, seq: int, root: Optional[str] = None) -> Dict[str, Any]:
+    def verify_audit_event(self, seq: int, root: Union[str, Mapping[str, Any], None] = None) -> Dict[str, Any]:
         """Fetch event + proof for ``seq`` and run every offline check.
 
-        See ``pax_api.audit.verify_event``. Pass ``root`` (e.g. the anchored
-        root) for a check that does not rely on this API's own batch record.
+        See ``pax_api.audit.verify_event``. Pass ``root`` (the anchored root, or the anchored
+        batch ``{"merkle_root", "first_seq", "last_seq"}``) for a check that does not rely on
+        this API's own batch record.
         """
         event = self.audit_event(seq)["data"]
         proof = self.audit_proof(seq)["data"]

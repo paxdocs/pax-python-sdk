@@ -55,6 +55,8 @@ def _require_secure_ws(url: str) -> str:
     The AUTH frame carries the credential, so a plaintext socket would expose it.
     """
     parts = urlsplit(url)
+    if parts.username is not None or parts.password is not None:
+        raise ValueError("WebSocket url may not carry credentials; got a URL with user info")
     host = (parts.hostname or "").lower()
     if parts.scheme == "wss" and parts.netloc:
         return url

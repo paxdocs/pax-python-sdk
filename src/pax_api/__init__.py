@@ -19,11 +19,12 @@ Offline audit verification:
     >>> PaxClient().verify_audit_event(1866215)["ok"]
 """
 
-__version__ = "3.2.1"
+__version__ = "3.2.2"
 
 from pax_api.client import PaxClient  # noqa: E402
 from pax_api.audit import (  # noqa: E402
     expected_proof_length,
+    fields_match_canonical,
     verify_chain,
     verify_event,
     verify_event_hash,
@@ -58,6 +59,7 @@ __all__ = [
     "PaxWrongEnvKeyError",
     "expected_proof_length",
     "verify_chain",
+    "fields_match_canonical",
     "verify_event",
     "verify_event_hash",
     "verify_merkle_proof",

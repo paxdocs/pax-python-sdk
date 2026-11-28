@@ -1,5 +1,18 @@
 # Changelog
 
+## 3.2.2 — 2026-11-28
+
+### Security
+- `base_url` refuses a query or fragment (`https://host/?x=` or `https://host/#` swallowed every request path), and the WebSocket `url` refuses embedded credentials.
+- `audit_event`, `audit_proof`, `audit_batch` and `audit_anchor` take only an `int` (`seq` from 1, `batch_num` from 0); `bool`, `float`, strings and negatives raise `ValueError` instead of being coerced into the path.
+- `verify_event` no longer passes an empty or inverted batch. `first_seq`/`last_seq` must be integers with `1 <= first_seq <= last_seq`; before, `last_seq < first_seq` gave a proof length of 0, so an empty proof passed for an `event_hash` equal to the root. A malformed `expected_proof_length` fails the check instead of raising.
+- `verify_event` and `verify_audit_event` accept the anchored batch `{"merkle_root", "first_seq", "last_seq"}` as `root`. Its bounds then set the seq range and the proof length, and `checks["batch_matches_anchor"]` fails if the API reports other bounds.
+- `fields_match_canonical` (now exported) binds `created_at_ms` to `canonical`'s `created_at` (milliseconds, sub-millisecond digits truncated). `require_all=True` fails when a bound field `canonical` carries is not served; `verify_event` uses it.
+- `verify_chain` checks the fields passed with each event against its `canonical` and reports `fields_mismatch`.
+
+### Fixed
+- `pax_api.client.__version__` (and the default `User-Agent`) said `3.1.0`; it now matches the package.
+
 ## 3.2.1 — 2026-11-24
 
 ### Security

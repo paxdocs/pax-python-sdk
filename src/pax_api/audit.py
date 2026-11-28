@@ -22,7 +22,7 @@ import hashlib
 import json
 from decimal import Decimal, InvalidOperation
 import re
-from typing import Any, Dict, List, Mapping, Optional, Sequence
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Union
 
 _HEX32 = re.compile(r"^[0-9a-fA-F]{64}$")
 
@@ -187,12 +187,43 @@ def _exact_equal(c: Any, v: Any) -> bool:
 _BOUND_FIELDS = ("seq", "event_type", "payload", "event_id", "emitter", "schema_version", "idempotency_key")
 
 
-def _fields_match_canonical(event: Mapping[str, Any]) -> bool:
+_ISO_RE = re.compile(
+    r"^([0-9]{4})-([0-9]{2})-([0-9]{2})[T ]([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.([0-9]{1,9}))?(Z|[+-][0-9]{2}:?[0-9]{2})$"
+)
+
+
+def _iso_to_ms(text: str) -> Optional[int]:
+    """Milliseconds since the epoch for an ISO-8601 timestamp, sub-millisecond digits truncated."""
+    import calendar
+
+    m = _ISO_RE.match(text)
+    if not m:
+        return None
+    y, mo, d, h, mi, se, frac, zone = m.groups()
+    try:
+        secs = calendar.timegm((int(y), int(mo), int(d), int(h), int(mi), int(se), 0, 0, 0))
+    except (ValueError, OverflowError):
+        return None
+    ms = secs * 1000 + int(((frac or "") + "000")[:3])
+    if zone != "Z":
+        z = zone.replace(":", "")
+        off = (int(z[1:3]) * 60 + int(z[3:5])) * 60000
+        ms -= off if z[0] == "+" else -off
+    return ms
+
+
+def _is_int(v: Any) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def _fields_match_canonical(event: Mapping[str, Any], require_all: bool = False) -> bool:
     """True when every bound top-level field equals its value inside ``canonical``.
 
     ``canonical`` must parse to exactly one reading (no repeated keys). Top-level fields
     must match in type and value; inside ``payload`` a canonical number may be served as its
-    plain decimal string (see ``_value_equal``).
+    plain decimal string (see ``_value_equal``). ``created_at_ms`` must be ``canonical``'s
+    ``created_at`` in milliseconds (sub-millisecond digits truncated). With ``require_all``
+    (used by ``verify_event``) a bound field ``canonical`` carries must also be served.
     """
     canonical = event.get("canonical")
     if not isinstance(canonical, str):
@@ -202,20 +233,37 @@ def _fields_match_canonical(event: Mapping[str, Any]) -> bool:
         return False
     for f in _BOUND_FIELDS:
         if f not in event:
+            if require_all and f in c:
+                return False
             continue
         if f not in c or not _value_equal(c[f], event[f], lossless_numbers=(f == "payload")):
             return False
+    if "created_at_ms" in event:
+        created = c.get("created_at")
+        ms = _iso_to_ms(created) if isinstance(created, str) else None
+        served = event["created_at_ms"]
+        if ms is None or not _is_int(served) or served != ms:
+            return False
+    elif require_all and "created_at" in c:
+        return False
     return True
 
 
-def verify_event(event: Mapping[str, Any], proof: Mapping[str, Any], root: Optional[str] = None) -> Dict[str, Any]:
+fields_match_canonical = _fields_match_canonical
+
+
+def verify_event(
+    event: Mapping[str, Any], proof: Mapping[str, Any], root: Union[str, Mapping[str, Any], None] = None
+) -> Dict[str, Any]:
     """Run all three checks for one event.
 
     Args:
         event: ``data`` of ``GET /v1/audit/events/{seq}``.
         proof: ``data`` of ``GET /v1/audit/proof/{seq}``.
         root: Root to verify against. Defaults to ``proof["batch"]["merkle_root"]``;
-            pass the externally anchored root for an independent check.
+            pass the externally anchored root for an independent check, or the anchored batch
+            ``{"merkle_root", "first_seq", "last_seq"}`` so its bounds (not the API's) set the
+            seq range and the proof length.
 
     Returns:
         ``{"ok": bool, "checks": {...}, "reason": str | None, "root_source": "proof" | "provided",
@@ -226,28 +274,40 @@ def verify_event(event: Mapping[str, Any], proof: Mapping[str, Any], root: Optio
     # caller supplies (the externally anchored one) is what makes the check independent.
     root_source = "provided" if root else "proof"
     prov = {"root_source": root_source, "independent": root_source == "provided"}
-    batch = proof.get("batch") or {}
+    batch: Mapping[str, Any] = proof.get("batch") or {}
+    anchored = root if isinstance(root, Mapping) else None
+    root_hex: Optional[str] = str(anchored.get("merkle_root", "")) if anchored is not None else (
+        root if isinstance(root, str) else None
+    )
+    bounds: Mapping[str, Any] = anchored if anchored is not None else batch
     seq: Any = event.get("seq")
     checks["event_hash"] = verify_event_hash(event)
     # The hash only proves `canonical`; the fields a caller actually reads (event_type,
     # payload, ...) must be the ones `canonical` commits to, or a server could serve an
     # honest canonical next to a different payload.
-    checks["fields_match_canonical"] = _fields_match_canonical(event)
+    checks["fields_match_canonical"] = _fields_match_canonical(event, require_all=True)
     checks["same_event"] = (
         proof.get("seq") == seq and str(proof.get("event_hash", "")).lower() == str(event.get("event_hash", "")).lower()
     )
-    try:
-        first, last = int(batch["first_seq"]), int(batch["last_seq"])
-        leaf_count = last - first + 1
-        exp_len = expected_proof_length(leaf_count)
-        checks["seq_in_batch"] = first <= int(seq) <= last
-    except (KeyError, TypeError, ValueError):
-        return {"ok": False, "checks": checks, "reason": "proof.batch is missing first_seq/last_seq", **prov}
+    first_raw: Any = bounds.get("first_seq")
+    last_raw: Any = bounds.get("last_seq")
+    # Integers only (no "5", 5.0 or True), first >= 1 and last >= first: an empty or inverted
+    # batch gives a proof length of 0, and an empty proof "proves" a leaf equal to the root.
+    if not (_is_int(first_raw) and _is_int(last_raw) and 1 <= first_raw <= last_raw):
+        where = "anchored batch" if anchored is not None else "proof.batch"
+        return {"ok": False, "checks": checks, "reason": where + " has no valid first_seq/last_seq", **prov}
+    first: int = first_raw
+    last: int = last_raw
+    if anchored is not None:
+        checks["batch_matches_anchor"] = batch.get("first_seq") == first and batch.get("last_seq") == last
+    leaf_count = last - first + 1
+    exp_len = expected_proof_length(leaf_count)
+    checks["seq_in_batch"] = _is_int(seq) and first <= seq <= last
     server_len = proof.get("expected_proof_length")
-    checks["server_length_agrees"] = server_len is None or int(server_len) == exp_len
+    checks["server_length_agrees"] = server_len is None or (_is_int(server_len) and server_len == exp_len)
     merkle_proof: List[str] = list(proof.get("merkle_proof") or [])
     checks["merkle"] = verify_merkle_proof(
-        str(event.get("event_hash", "")), root or str(batch.get("merkle_root", "")), merkle_proof, exp_len
+        str(event.get("event_hash", "")), root_hex or str(batch.get("merkle_root", "")), merkle_proof, exp_len
     )
     failed = [k for k, v in checks.items() if not v]
     if event.get("canonical_withheld"):
@@ -282,7 +342,8 @@ def verify_chain(events: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
 
     Returns:
         ``{"ok", "count", "first_seq", "last_seq", "breaks": [{"seq", "problem"}]}`` where
-        problem is ``seq_gap``, ``prev_hash_mismatch``, ``event_hash_invalid`` or ``duplicate_seq``.
+        problem is ``seq_gap``, ``prev_hash_mismatch``, ``event_hash_invalid``, ``fields_mismatch``
+        (a field passed with an event differs from its ``canonical``) or ``duplicate_seq``.
     """
     try:
         ordered = sorted(events, key=lambda e: int(e.get("seq")))  # type: ignore[arg-type]
@@ -294,6 +355,8 @@ def verify_chain(events: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
         seq = int(e.get("seq"))  # type: ignore[arg-type]
         if not verify_event_hash(e):
             breaks.append({"seq": seq, "problem": "event_hash_invalid"})
+        elif not _fields_match_canonical(e):
+            breaks.append({"seq": seq, "problem": "fields_mismatch"})
         if k == 0:
             continue
         p = ordered[k - 1]
