@@ -243,7 +243,8 @@ _UNAUTHENTICATED_BATCH_FIELDS = ("anchored_at_ms", "anchor_target", "anchor_ref"
 
 
 _ISO_RE = re.compile(
-    r"^([0-9]{4})-([0-9]{2})-([0-9]{2})[T ]([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.([0-9]{1,9}))?(Z|[+-][0-9]{2}:?[0-9]{2})$"
+    r"^([0-9]{4})-([0-9]{2})-([0-9]{2})[T ]([0-9]{2}):([0-9]{2}):([0-9]{2})"
+    r"(?:\.([0-9]{1,9}))?(Z|[+-][0-9]{2}:?[0-9]{2})$"
 )
 
 
@@ -461,7 +462,8 @@ def _verify_event(
             "leaf_count": leaf_count,
             "expected_proof_length": exp_len,
             "reason": "canonical withheld for this event (account identifiers redacted); "
-                      "only Merkle inclusion was checked. Fetch it with the key of the account it names to verify content.",
+                      "only Merkle inclusion was checked. Fetch it with the key of the account it names "
+                      "to verify content.",
             **prov,
         }
     return {

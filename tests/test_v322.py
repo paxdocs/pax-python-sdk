@@ -87,7 +87,8 @@ def test_verify_chain_flags_fields_mismatch():
 
 def test_inverted_or_empty_batch_never_verifies():
     ev, proof = _FX["event"], _FX["proof"]
-    for b in ({"first_seq": 5, "last_seq": 4}, {"first_seq": 0, "last_seq": 0}, {"first_seq": "1", "last_seq": "9"}, {"first_seq": True, "last_seq": True}):
+    for b in ({"first_seq": 5, "last_seq": 4}, {"first_seq": 0, "last_seq": 0},
+              {"first_seq": "1", "last_seq": "9"}, {"first_seq": True, "last_seq": True}):
         r = verify_event(ev, dict(proof, batch=dict(proof["batch"], **b)))
         assert not r["ok"], b
 

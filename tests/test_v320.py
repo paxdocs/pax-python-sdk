@@ -57,7 +57,8 @@ def test_supplied_root_is_independent():
 # ── lossless numbers (already exact in Python; guard it) ─────────────────────
 def test_large_numbers_compare_exactly():
     c = '{"seq":1,"event_type":"t","payload":{"amt":9007199254740993,"px":1716.73388210524519}}'
-    ok = {"seq": 1, "event_type": "t", "payload": {"amt": 9007199254740993, "px": "1716.73388210524519"}, "canonical": c}
+    ok = {"seq": 1, "event_type": "t",
+          "payload": {"amt": 9007199254740993, "px": "1716.73388210524519"}, "canonical": c}
     assert _fields_match_canonical(ok)
     bad = dict(ok, payload={"amt": 9007199254740992, "px": "1716.73388210524519"})
     assert not _fields_match_canonical(bad)
@@ -109,14 +110,16 @@ def test_redirect_refused():
 
 @responses.activate
 def test_error_only_2xx_is_error():
-    responses.add(responses.GET, f"{BASE}/v1/health", status=200, json={"error": {"code": "UPSTREAM_ERROR", "message": "x"}})
+    responses.add(responses.GET, f"{BASE}/v1/health", status=200,
+                  json={"error": {"code": "UPSTREAM_ERROR", "message": "x"}})
     with pytest.raises(PaxError):
         PaxClient(base_url=BASE, max_retries=1).get_health()
 
 
 @responses.activate
 def test_data_with_error_null_still_ok():
-    responses.add(responses.GET, f"{BASE}/v1/health", status=200, json={"ok": True, "data": {"status": "ok"}, "error": None})
+    responses.add(responses.GET, f"{BASE}/v1/health", status=200,
+                  json={"ok": True, "data": {"status": "ok"}, "error": None})
     assert PaxClient(base_url=BASE).get_health()["data"]["status"] == "ok"
 
 
