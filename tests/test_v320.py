@@ -24,7 +24,9 @@ def _sha(s):
 
 def _mk(seq, prev, payload):
     canonical = json.dumps({"seq": seq, "event_type": "t", "payload": payload}, separators=(",", ":"))
-    return {"seq": seq, "prev_event_hash": prev, "canonical": canonical, "event_hash": _sha(prev + canonical)}
+    # served the way GET /v1/audit/events/{seq} serves it: the bound fields next to canonical
+    return {"seq": seq, "event_type": "t", "payload": payload, "prev_event_hash": prev,
+            "canonical": canonical, "event_hash": _sha(prev + canonical)}
 
 
 def _chain(n):

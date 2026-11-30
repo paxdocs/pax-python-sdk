@@ -59,7 +59,7 @@ def verify_merkle_proof(leaf: str, root: str, proof: Sequence[str], expected_len
     """
     if not (_is_hex32(leaf) and _is_hex32(root)):
         return False
-    if isinstance(proof, (str, bytes)) or len(proof) != int(expected_length):
+    if not isinstance(proof, (list, tuple)) or not _is_int(expected_length) or len(proof) != expected_length:
         return False
     if not all(_is_hex32(s) for s in proof):
         return False
@@ -75,8 +75,18 @@ def verify_event_hash(event: Mapping[str, Any]) -> bool:
     """Recompute ``event_hash`` from ``prev_event_hash`` + ``canonical``.
 
     ``event`` is the ``data`` object of ``GET /v1/audit/events/{seq}``. Also
-    checks that the canonical string commits to the same ``seq``.
+    checks that the canonical string commits to the same ``seq``. Never raises on
+    JSON-shaped input: anything malformed is ``False``.
     """
+    try:
+        return _verify_event_hash(event)
+    except Exception:  # noqa: BLE001 - a verifier answers False, it does not crash the caller
+        return False
+
+
+def _verify_event_hash(event: Mapping[str, Any]) -> bool:
+    if not isinstance(event, Mapping):
+        return False
     prev = event.get("prev_event_hash")
     canonical = event.get("canonical")
     expected = event.get("event_hash")
@@ -113,8 +123,12 @@ def _parse_canonical(canonical: str) -> Any:
 
     A repeated key in any object is refused: JSON parsers disagree on which copy wins, so
     two auditors could read different content out of the same hashed bytes. ``NaN`` and
-    ``Infinity`` (not JSON) are refused too. Numbers are kept as exact ``Decimal``s.
+    ``Infinity`` (not JSON) are refused too. Numbers are kept as exact ``Decimal``s. Nesting
+    deeper than ``_MAX_CANONICAL_DEPTH`` is refused before parsing (the decoder is recursive and
+    would otherwise raise ``RecursionError``).
     """
+    if _nesting_depth(canonical) > _MAX_CANONICAL_DEPTH:
+        return None
     try:
         return json.loads(
             canonical,
@@ -123,8 +137,36 @@ def _parse_canonical(canonical: str) -> Any:
             parse_int=Decimal,
             parse_constant=_reject_constant,
         )
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
+
+
+# Real events nest a few levels; this bound keeps the parser and the field comparison far from
+# the interpreter's recursion limit.
+_MAX_CANONICAL_DEPTH = 64
+
+
+def _nesting_depth(text: str) -> int:
+    """Deepest ``[``/``{`` nesting in ``text``, ignoring brackets inside JSON strings."""
+    depth = deepest = 0
+    in_str = esc = False
+    for ch in text:
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+        elif ch == '"':
+            in_str = True
+        elif ch in "[{":
+            depth += 1
+            if depth > deepest:
+                deepest = depth
+        elif ch in "]}":
+            depth -= 1
+    return deepest
 
 
 # A served decimal string that may stand for a JSON number in ``canonical``: plain decimal
@@ -192,6 +234,13 @@ _BOUND_FIELDS = ("seq", "event_type", "payload", "event_id", "emitter", "schema_
 # ``verify_event`` reports which of them were served as ``unauthenticated_fields``.
 _UNAUTHENTICATED_FIELDS = ("batch_id", "hash_recipe")
 
+# The same for the proof: anchor bookkeeping and descriptive text that neither the Merkle root
+# nor the batch bounds commit to. ``batch_num`` joins them unless an anchored batch that names
+# one was passed (then it is checked). ``verify_event`` reports the served ones as
+# ``unauthenticated_proof_fields``.
+_UNAUTHENTICATED_PROOF_FIELDS = ("verify_algo", "verify_snippet")
+_UNAUTHENTICATED_BATCH_FIELDS = ("anchored_at_ms", "anchor_target", "anchor_ref", "anchor_public_url")
+
 
 _ISO_RE = re.compile(
     r"^([0-9]{4})-([0-9]{2})-([0-9]{2})[T ]([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.([0-9]{1,9}))?(Z|[+-][0-9]{2}:?[0-9]{2})$"
@@ -229,8 +278,18 @@ def _fields_match_canonical(event: Mapping[str, Any], require_all: bool = False)
     must match in type and value; inside ``payload`` a canonical number may be served as its
     plain decimal string (see ``_value_equal``). ``created_at_ms`` must be ``canonical``'s
     ``created_at`` in milliseconds (sub-millisecond digits truncated). With ``require_all``
-    (used by ``verify_event``) a bound field ``canonical`` carries must also be served.
+    (used by ``verify_event`` and ``verify_chain``) a bound field ``canonical`` carries must
+    also be served. Never raises on JSON-shaped input: anything malformed is ``False``.
     """
+    try:
+        return _fields_match_canonical_impl(event, require_all)
+    except Exception:  # noqa: BLE001 - a verifier answers False, it does not crash the caller
+        return False
+
+
+def _fields_match_canonical_impl(event: Mapping[str, Any], require_all: bool) -> bool:
+    if not isinstance(event, Mapping):
+        return False
     canonical = event.get("canonical")
     if not isinstance(canonical, str):
         return False
@@ -267,31 +326,69 @@ def verify_event(
         event: ``data`` of ``GET /v1/audit/events/{seq}``.
         proof: ``data`` of ``GET /v1/audit/proof/{seq}``.
         root: Root to verify against. Defaults to ``proof["batch"]["merkle_root"]``;
-            pass the externally anchored root for an independent check, or the anchored batch
-            ``{"merkle_root", "first_seq", "last_seq"}`` so its bounds (not the API's) set the
-            seq range and the proof length.
+            pass the externally anchored root (64 hex chars) for an independent check, or the
+            anchored batch ``{"merkle_root", "first_seq", "last_seq"}`` (optionally
+            ``"batch_num"``) so its bounds (not the API's) set the seq range and the proof
+            length. A ``root`` that is passed must hold a valid 64-hex root: anything else
+            (missing or empty ``merkle_root``, a number, ...) fails; it never falls back to the
+            root inside ``proof``.
 
     Returns:
         ``{"ok": bool, "checks": {...}, "reason": str | None, "root_source": "proof" | "provided",
-        "independent": bool, "unauthenticated_fields": [str]}``. ``independent`` is true only
-        when ``root`` was passed. ``unauthenticated_fields`` lists served fields nothing
-        verifiable commits to (``batch_id``, ``hash_recipe``): ``ok`` says nothing about them, so
-        identify the batch by ``batch_num`` / ``first_seq`` / ``last_seq`` instead of ``batch_id``.
+        "independent": bool, "unauthenticated_fields": [str], "unauthenticated_proof_fields": [str]}``.
+        ``independent`` is true only when a passed root was valid and the Merkle check used it.
+        ``unauthenticated_fields`` lists served event fields nothing verifiable commits to
+        (``batch_id``, ``hash_recipe``); ``unauthenticated_proof_fields`` does the same for the
+        proof (anchor metadata such as ``batch.anchored_at_ms``, ``verify_algo``, and
+        ``batch.batch_num`` unless an anchored batch with ``batch_num`` was passed). ``ok`` says
+        nothing about either list. Never raises on JSON-shaped input.
     """
+    try:
+        return _verify_event(event, proof, root)
+    except Exception as exc:  # noqa: BLE001 - a verifier answers ok=False, it does not crash the caller
+        return {
+            "ok": False,
+            "checks": {},
+            "reason": "malformed input (" + type(exc).__name__ + ")",
+            "root_source": "proof" if root is None else "provided",
+            "independent": False,
+            "unauthenticated_fields": [],
+            "unauthenticated_proof_fields": [],
+        }
+
+
+def _verify_event(
+    event: Mapping[str, Any], proof: Mapping[str, Any], root: Union[str, Mapping[str, Any], None]
+) -> Dict[str, Any]:
     checks: Dict[str, bool] = {}
     # A root read from the proof response only shows the API agrees with itself; a root the
-    # caller supplies (the externally anchored one) is what makes the check independent.
-    root_source = "provided" if root else "proof"
+    # caller supplies (the externally anchored one) is what makes the check independent. A
+    # passed root must be usable: never fall back to the proof's own root behind a caller who
+    # meant to check against something else.
+    root_source = "proof" if root is None else "provided"
+    anchored: Optional[Mapping[str, Any]] = root if isinstance(root, Mapping) else None
+    root_hex: Optional[str] = None
+    if root is not None:
+        candidate: Any = anchored.get("merkle_root") if anchored is not None else root
+        if _is_hex32(candidate):
+            root_hex = candidate
     prov: Dict[str, Any] = {
         "root_source": root_source,
-        "independent": root_source == "provided",
-        "unauthenticated_fields": [f for f in _UNAUTHENTICATED_FIELDS if event.get(f) is not None],
+        # set when the Merkle check actually runs against the passed root
+        "independent": False,
+        "unauthenticated_fields": [],
+        "unauthenticated_proof_fields": [],
     }
-    batch: Mapping[str, Any] = proof.get("batch") or {}
-    anchored = root if isinstance(root, Mapping) else None
-    root_hex: Optional[str] = str(anchored.get("merkle_root", "")) if anchored is not None else (
-        root if isinstance(root, str) else None
-    )
+    if not isinstance(event, Mapping) or not isinstance(proof, Mapping):
+        return {"ok": False, "checks": checks, "reason": "event and proof must be objects", **prov}
+    prov["unauthenticated_fields"] = [f for f in _UNAUTHENTICATED_FIELDS if event.get(f) is not None]
+    if root is not None and root_hex is None:
+        what = "anchored batch merkle_root" if anchored is not None else "root"
+        return {"ok": False, "checks": checks, "reason": what + " must be a 64-hex Merkle root", **prov}
+    batch_raw: Any = proof.get("batch")
+    if batch_raw is not None and not isinstance(batch_raw, Mapping):
+        return {"ok": False, "checks": checks, "reason": "proof.batch must be an object", **prov}
+    batch: Mapping[str, Any] = batch_raw or {}
     bounds: Mapping[str, Any] = anchored if anchored is not None else batch
     seq: Any = event.get("seq")
     checks["event_hash"] = verify_event_hash(event)
@@ -300,7 +397,10 @@ def verify_event(
     # honest canonical next to a different payload.
     checks["fields_match_canonical"] = _fields_match_canonical(event, require_all=True)
     checks["same_event"] = (
-        proof.get("seq") == seq and str(proof.get("event_hash", "")).lower() == str(event.get("event_hash", "")).lower()
+        _is_int(seq)
+        and proof.get("seq") == seq
+        and _is_hex32(proof.get("event_hash"))
+        and str(proof.get("event_hash")).lower() == str(event.get("event_hash", "")).lower()
     )
     first_raw: Any = bounds.get("first_seq")
     last_raw: Any = bounds.get("last_seq")
@@ -311,8 +411,17 @@ def verify_event(
         return {"ok": False, "checks": checks, "reason": where + " has no valid first_seq/last_seq", **prov}
     first: int = first_raw
     last: int = last_raw
+    batch_num_checked = False
     if anchored is not None:
-        checks["batch_matches_anchor"] = batch.get("first_seq") == first and batch.get("last_seq") == last
+        same_bounds = batch.get("first_seq") == first and batch.get("last_seq") == last
+        # The anchored batch_num (when the caller has one) must be the batch the proof names.
+        a_num: Any = anchored.get("batch_num")
+        p_num: Any = batch.get("batch_num")
+        same_num = True
+        if a_num is not None:
+            batch_num_checked = True
+            same_num = _is_int(a_num) and (p_num is None or (_is_int(p_num) and p_num == a_num))
+        checks["batch_matches_anchor"] = same_bounds and same_num
     leaf_count = last - first + 1
     exp_len = expected_proof_length(leaf_count)
     checks["seq_in_batch"] = _is_int(seq) and first <= seq <= last
@@ -329,9 +438,18 @@ def verify_event(
     )
     server_len = proof.get("expected_proof_length")
     checks["server_length_agrees"] = server_len is None or (_is_int(server_len) and server_len == exp_len)
-    merkle_proof: List[str] = list(proof.get("merkle_proof") or [])
-    checks["merkle"] = verify_merkle_proof(
-        str(event.get("event_hash", "")), root_hex or str(batch.get("merkle_root", "")), merkle_proof, exp_len
+    # leaf_count is the batch size the bounds fix; a served one that disagrees describes another batch.
+    served_count = proof.get("leaf_count")
+    checks["leaf_count_agrees"] = served_count is None or (_is_int(served_count) and served_count == leaf_count)
+    mp: Any = proof.get("merkle_proof")
+    prov["independent"] = root_hex is not None
+    checks["merkle"] = isinstance(mp, (list, tuple)) and verify_merkle_proof(
+        str(event.get("event_hash", "")), root_hex or str(batch.get("merkle_root", "")), list(mp), exp_len
+    )
+    prov["unauthenticated_proof_fields"] = (
+        [f for f in _UNAUTHENTICATED_PROOF_FIELDS if proof.get(f) is not None]
+        + ["batch." + f for f in _UNAUTHENTICATED_BATCH_FIELDS if batch.get(f) is not None]
+        + (["batch.batch_num"] if batch.get("batch_num") is not None and not batch_num_checked else [])
     )
     failed = [k for k, v in checks.items() if not v]
     if event.get("canonical_withheld"):
@@ -360,42 +478,55 @@ def verify_chain(events: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
     """Check that a range of events forms one unbroken hash chain.
 
     Seqs must be contiguous, each ``prev_event_hash`` must equal the previous event's
-    ``event_hash``, and every ``event_hash`` must recompute. ``verify_event`` checks one
-    event against itself and its proof and cannot see a deleted or reordered
-    predecessor; this can, over the range passed. Events may be in any order.
+    ``event_hash``, every ``event_hash`` must recompute, and every bound field ``canonical``
+    carries must be served with the value it commits to (as in ``verify_event``, so an event
+    with its ``payload`` removed is a break). ``verify_event`` checks one event against itself
+    and its proof and cannot see a deleted or reordered predecessor; this can, over the range
+    passed. Pass ``data`` objects of ``GET /v1/audit/events/{seq}``, in any order. Never raises
+    on JSON-shaped input.
 
     Returns:
         ``{"ok", "count", "first_seq", "last_seq", "breaks": [{"seq", "problem"}]}`` where
         problem is ``seq_gap``, ``prev_hash_mismatch``, ``event_hash_invalid``, ``fields_mismatch``
-        (a field passed with an event differs from its ``canonical``) or ``duplicate_seq``.
+        (a bound field is missing or differs from its ``canonical``), ``duplicate_seq`` or
+        ``seq_invalid``.
     """
     try:
-        ordered = sorted(events, key=lambda e: int(e.get("seq")))  # type: ignore[arg-type]
-    except (TypeError, ValueError):
-        return {"ok": False, "count": len(events), "first_seq": None, "last_seq": None,
+        return _verify_chain(events)
+    except Exception:  # noqa: BLE001 - a verifier answers ok=False, it does not crash the caller
+        return {"ok": False, "count": 0, "first_seq": None, "last_seq": None,
                 "breaks": [{"seq": None, "problem": "seq_invalid"}]}
+
+
+def _verify_chain(events: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+    if isinstance(events, (str, bytes, Mapping)):
+        events = []
+    items = list(events)
+    if not items or not all(isinstance(e, Mapping) and _is_int(e.get("seq")) for e in items):
+        return {"ok": False, "count": len(items), "first_seq": None, "last_seq": None,
+                "breaks": [{"seq": None, "problem": "seq_invalid"}] if items else []}
+    ordered = sorted(items, key=lambda e: e["seq"])
     breaks: List[Dict[str, Any]] = []
     for k, e in enumerate(ordered):
-        seq = int(e.get("seq"))  # type: ignore[arg-type]
+        seq: int = e["seq"]
         if not verify_event_hash(e):
             breaks.append({"seq": seq, "problem": "event_hash_invalid"})
-        elif not _fields_match_canonical(e):
+        elif not _fields_match_canonical(e, require_all=True):
             breaks.append({"seq": seq, "problem": "fields_mismatch"})
         if k == 0:
             continue
-        p = ordered[k - 1]
-        pseq = int(p.get("seq"))  # type: ignore[arg-type]
+        pseq: int = ordered[k - 1]["seq"]
         if seq == pseq:
             breaks.append({"seq": seq, "problem": "duplicate_seq"})
             continue
         if seq != pseq + 1:
             breaks.append({"seq": seq, "problem": "seq_gap"})
-        elif str(e.get("prev_event_hash", "")).lower() != str(p.get("event_hash", "")).lower():
+        elif str(e.get("prev_event_hash", "")).lower() != str(ordered[k - 1].get("event_hash", "")).lower():
             breaks.append({"seq": seq, "problem": "prev_hash_mismatch"})
     return {
         "ok": bool(ordered) and not breaks,
         "count": len(ordered),
-        "first_seq": int(ordered[0]["seq"]) if ordered else None,
-        "last_seq": int(ordered[-1]["seq"]) if ordered else None,
+        "first_seq": ordered[0]["seq"] if ordered else None,
+        "last_seq": ordered[-1]["seq"] if ordered else None,
         "breaks": breaks,
     }

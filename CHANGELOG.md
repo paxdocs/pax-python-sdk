@@ -1,5 +1,14 @@
 # Changelog
 
+## 3.2.4 — 2026-11-30
+
+### Security
+- `verify_event`: a `root` that is passed must be a valid 64-hex Merkle root, either bare or as the anchored batch's `merkle_root`. A missing or empty `merkle_root`, a number, or any other value now fails with a reason. Before, such a root fell back to the root inside the proof response while the result still said `independent=True`. `independent` is now true only when the Merkle check ran against the passed root.
+- `verify_event`, `verify_event_hash`, `verify_chain`, `fields_match_canonical` and `verify_merkle_proof` never raise on JSON-shaped input; anything malformed is `False` / `ok=False`. Before, a deeply nested `canonical` raised `RecursionError`, a non-object `proof["batch"]` raised `AttributeError`, and a non-list `merkle_proof` raised `TypeError`. A `canonical` nested more than 64 levels deep is refused.
+- `verify_event` checks the proof's `leaf_count` against the batch bounds (`last_seq - first_seq + 1`) as `checks["leaf_count_agrees"]`. When the anchored batch you pass includes `batch_num`, `checks["batch_matches_anchor"]` also requires the proof's `batch.batch_num` to equal it.
+- `verify_event` results carry `unauthenticated_proof_fields`: the served proof fields nothing verifiable commits to (`verify_algo`, `verify_snippet`, `batch.anchored_at_ms`, `batch.anchor_target`, `batch.anchor_ref`, `batch.anchor_public_url`, and `batch.batch_num` unless your anchored batch names one). `ok` says nothing about them.
+- `verify_chain` requires every bound field `canonical` carries to be served, as `verify_event` does, so an event with its `payload` (or `created_at_ms`) removed is a `fields_mismatch` break. Pass `data` objects of `GET /v1/audit/events/{seq}`, which serve every bound field. Seqs must be integers; anything else is `seq_invalid`.
+
 ## 3.2.3 — 2026-11-28
 
 ### Security

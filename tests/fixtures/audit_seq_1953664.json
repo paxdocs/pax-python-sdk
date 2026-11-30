@@ -1,0 +1,49 @@
+{
+  "event": {
+    "event_id": "b02efe0d-ee45-4a5e-9f9a-cd99dc4081f6",
+    "seq": 1953664,
+    "event_type": "fast_round.commit",
+    "prev_event_hash": "3ba050d784e66b8f24392f4fe8f1017c0d00df6d5e7d5deb957bc38dd89f1521",
+    "event_hash": "ec69c46270a356776e8040aa66cd3f8170feece03b2404be69c93c5c1d873c76",
+    "payload": {
+      "tf": "1m",
+      "asset": "ETH",
+      "round_id": "fast-eth-1m-round-250870",
+      "market_id": "fast-eth-1m",
+      "start_price": 1646.7982693810688,
+      "committed_at": 1795612726196,
+      "round_duration": 60
+    },
+    "idempotency_key": "commit_fast-eth-1m_fast-eth-1m-round-250870",
+    "created_at_ms": 1795612728576,
+    "emitter": "fast_commit:3",
+    "schema_version": 1,
+    "batch_id": "a71a66df-0f27-4916-a795-f259a06889ce",
+    "batch_seq": 2,
+    "canonical": "{\"seq\": 1953664, \"emitter\": \"fast_commit:3\", \"payload\": {\"tf\": \"1m\", \"asset\": \"ETH\", \"round_id\": \"fast-eth-1m-round-250870\", \"market_id\": \"fast-eth-1m\", \"start_price\": 1646.7982693810688, \"committed_at\": 1795612726196, \"round_duration\": 60}, \"event_id\": \"b02efe0d-ee45-4a5e-9f9a-cd99dc4081f6\", \"created_at\": \"2026-11-25T13:18:48.576296Z\", \"event_type\": \"fast_round.commit\", \"schema_version\": 1, \"idempotency_key\": \"commit_fast-eth-1m_fast-eth-1m-round-250870\"}",
+    "hash_recipe": "event_hash = sha256_hex(utf8(prev_event_hash + canonical)); prev_event_hash is the 64-char lowercase hex text of the previous event (64 zeros for seq 1); canonical is returned verbatim."
+  },
+  "proof": {
+    "seq": 1953664,
+    "event_hash": "ec69c46270a356776e8040aa66cd3f8170feece03b2404be69c93c5c1d873c76",
+    "batch": {
+      "batch_num": 73377,
+      "merkle_root": "1a04d2903e678eb1d6d907501db7312dd1c47fb082d9a3f8c3b4c2bda52f19c6",
+      "first_seq": 1953662,
+      "last_seq": 1953664,
+      "anchored_at_ms": 1795612736460,
+      "anchor_target": "r2:pax-audit-batches/pax-audit/batches/73377.json",
+      "anchor_ref": "https://api.predictasiax.com/v1/audit/anchor/73377/raw",
+      "anchor_public_url": "https://api.predictasiax.com/v1/audit/anchor/73377/raw"
+    },
+    "merkle_proof": [
+      "ec69c46270a356776e8040aa66cd3f8170feece03b2404be69c93c5c1d873c76",
+      "5b45a37ff8442e588f4a9a3833dbe141fc398e4f276d01a16adaae13bb977566"
+    ],
+    "leaf_index": 2,
+    "leaf_count": 3,
+    "expected_proof_length": 2,
+    "verify_algo": "SHA-256 over the sorted pair of RAW 32-byte digests (decode each hex leaf/sibling to 32 bytes, order the pair by byte value, concat, sha256); an odd level duplicates its last node. Same pair ordering as OpenZeppelin MerkleProof, but the hash is SHA-256, not keccak256. A proof is valid only if every element is exactly 32 bytes AND proof.length == expected_proof_length (ceil(log2(leaf_count))) — without the length check an internal node could be passed off as a leaf. Bind the leaf to the event too: sha256_hex(prev_event_hash + canonical) == event_hash (GET /v1/audit/events/:seq).",
+    "verify_snippet": "function verify(leaf, root, proof, expectedLen){ const hex32 = (x) => typeof x === \"string\" && /^[0-9a-f]{64}$/i.test(x); if (!hex32(leaf) || !hex32(root) || !proof.every(hex32) || proof.length !== expectedLen) return false; let h = Buffer.from(leaf,\"hex\"); for (const s of proof){ const S = Buffer.from(s,\"hex\"); const [a,b] = Buffer.compare(h,S)<=0?[h,S]:[S,h]; h = crypto.createHash(\"sha256\").update(Buffer.concat([a,b])).digest(); } return h.toString(\"hex\") === root.toLowerCase(); }"
+  }
+}

@@ -86,11 +86,13 @@ result = pax.verify_audit_event(1866215)
 print(result["ok"], result["checks"])
 # checks: event_hash (sha256(prev_event_hash + canonical)), fields_match_canonical,
 #         same_event, seq_in_batch, position_in_batch, server_length_agrees,
-#         merkle (incl. proof length)
+#         leaf_count_agrees, merkle (incl. proof length)
 # result["root_source"] is "proof" or "provided"; result["independent"] is True only
-# when you passed the anchored root
-# result["unauthenticated_fields"]: served fields nothing verifiable commits to
-# (batch_id, hash_recipe); identify a batch by batch_num / first_seq / last_seq
+# when the Merkle check ran against the anchored root you passed (a root that is not
+# a 64-hex digest fails the check instead of falling back to the proof's root)
+# result["unauthenticated_fields"] / result["unauthenticated_proof_fields"]: served
+# event / proof fields nothing verifiable commits to (batch_id, hash_recipe; anchor
+# metadata such as batch.anchored_at_ms); identify a batch by batch_num / first_seq / last_seq
 
 # Low level
 proof = pax.audit_proof(1866215)["data"]
@@ -108,7 +110,8 @@ from pax_api import verify_chain
 
 events = [pax.audit_event(seq)["data"] for seq in range(100, 103)]
 r = verify_chain(events)
-# r["ok"], r["breaks"] = [{"seq": ..., "problem": "seq_gap" | "prev_hash_mismatch" | "event_hash_invalid" | "duplicate_seq"}]
+# r["ok"], r["breaks"] = [{"seq": ..., "problem": "seq_gap" | "prev_hash_mismatch" | "event_hash_invalid"
+#                                               | "fields_mismatch" | "duplicate_seq" | "seq_invalid"}]
 ```
 
 ## WebSocket streams
