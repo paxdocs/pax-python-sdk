@@ -1,5 +1,10 @@
 # Changelog
 
+## 3.3.1 — 2026-12-01
+
+### Fixed
+- `wait_for_fill` finds the order id in every shape of a `place_order` response: `data.order_id`, `data.orderId`, `data.id`, `data.order.id`, or the envelope's `attribution.order_id`. 3.3.0 read only the first three.
+
 ## 3.3.0 — 2026-12-01
 
 ### Added

@@ -158,6 +158,19 @@ def test_wait_for_fill_ws_wakes_early_and_unregisters() -> None:
     assert ws._handlers.get("user_orders_update") == []
 
 
+@pytest.mark.parametrize("placed", [
+    {"ok": True, "data": {"order_id": OID}},
+    {"ok": True, "data": {"orderId": OID}},
+    {"ok": True, "data": {"order": {"id": OID}}},
+    {"ok": True, "data": {"ok": True}, "attribution": {"order_id": OID}},
+    {"order_id": OID},
+])
+@responses.activate
+def test_wait_for_fill_place_result_shapes(placed: dict) -> None:
+    responses.add(responses.GET, f"{BASE}/v1/orders", json=_orders(_order("FILLED", "10")))
+    assert _client().wait_for_fill(placed, poll_interval=0.01)["status"] == "filled"
+
+
 def test_wait_for_fill_requires_id() -> None:
     with pytest.raises(ValueError):
         _client().wait_for_fill({})

@@ -29,7 +29,7 @@ from pax_api.errors import PaxError, build_error
 from pax_api.retry import run_with_retry
 from pax_api.wait import FINAL_ORDER_STATUSES, normalize_order_status, wait_loop
 
-__version__ = "3.3.0"  # keep in sync with __init__.py + pyproject.toml
+__version__ = "3.3.1"  # keep in sync with __init__.py + pyproject.toml
 
 DEFAULT_BASE_URL = "https://api.predictasiax.com"
 DEFAULT_TIMEOUT = 30.0
@@ -86,6 +86,23 @@ def _data(resp: Any) -> Any:
     if isinstance(resp, dict) and "data" in resp:
         return resp["data"]
     return resp
+
+
+def _placed_order_id(order: Any) -> str:
+    """The order id in a ``place_order`` response (envelope or its ``data``), or the id itself."""
+    if not isinstance(order, Mapping):
+        return str(order or "")
+    inner = order.get("data")
+    src: Mapping[str, Any] = inner if isinstance(inner, Mapping) else order
+    n = src.get("order")
+    nested: Mapping[str, Any] = n if isinstance(n, Mapping) else {}
+    a = order.get("attribution")
+    attribution: Mapping[str, Any] = a if isinstance(a, Mapping) else {}
+    for v in (src.get("order_id"), src.get("orderId"), src.get("id"), nested.get("id"),
+              nested.get("order_id"), attribution.get("order_id")):
+        if v:
+            return str(v)
+    return ""
 
 
 def _new_idempotency_key() -> str:
@@ -397,13 +414,7 @@ class PaxClient:
         :class:`~pax_api.wait.PaxWaitAbortedError`. 429, 5xx and connection errors keep the
         wait going; any other error is raised.
         """
-        if isinstance(order, Mapping):
-            inner = order.get("data")
-            src: Mapping[str, Any] = inner if isinstance(inner, Mapping) else order
-            oid = src.get("order_id") or src.get("orderId") or src.get("id")
-        else:
-            oid = order
-        oid = str(oid or "")
+        oid = _placed_order_id(order)
         if not oid:
             raise ValueError("wait_for_fill: an order id (or the result of place_order) is required")
         if until not in ("final", "any_fill"):
