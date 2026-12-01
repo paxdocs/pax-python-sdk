@@ -19,7 +19,7 @@ Offline audit verification:
     >>> PaxClient().verify_audit_event(1866215)["ok"]
 """
 
-__version__ = "3.2.4"
+__version__ = "3.3.0"
 
 from pax_api.client import PaxClient  # noqa: E402
 from pax_api.audit import (  # noqa: E402
@@ -31,6 +31,12 @@ from pax_api.audit import (  # noqa: E402
     verify_merkle_proof,
 )
 from pax_api.ws_client import PaxWSClient  # noqa: E402
+from pax_api.wait import (  # noqa: E402
+    PaxWaitAbortedError,
+    PaxWaitTimeoutError,
+    is_transient_wait_error,
+    normalize_order_status,
+)
 from pax_api.errors import (  # noqa: E402
     PaxError,
     PaxAuthError,
@@ -57,6 +63,10 @@ __all__ = [
     "PaxReadOnlyModeError",
     "PaxSandboxOnlyError",
     "PaxWrongEnvKeyError",
+    "PaxWaitTimeoutError",
+    "PaxWaitAbortedError",
+    "is_transient_wait_error",
+    "normalize_order_status",
     "expected_proof_length",
     "verify_chain",
     "fields_match_canonical",

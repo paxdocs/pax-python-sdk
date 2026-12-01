@@ -1,5 +1,16 @@
 # Changelog
 
+## 3.3.0 — 2026-12-01
+
+### Added
+- `quote(market_id, side, action="buy", amount=None, shares=None)`: average price, fee, total, best and worst price and whether the book fills the whole size, without placing anything (`GET /v1/markets/{id}/quote`, public). A buy takes `amount` (USDT), a sell takes `shares`.
+- `wait_for_fill(order, market_id=None, until="final", timeout=60, poll_interval=None, ws=None, stop=None)`: waits until the order is filled, cancelled, expired or rejected (`until="any_fill"` also stops at the first partial fill) and returns `{"order", "status", "filled_size"}` as read over REST. Takes an order id or the response of `place_order`. A connected `PaxWSClient` passed as `ws` ends the wait as soon as a `user_orders_update` for that order arrives; the result is still read over REST.
+- `wait_for_settlement(market_id, timeout=None, poll_interval=30, stop=None)`: polls `GET /v1/markets/{id}/resolution` until `status` is `settled` and returns its data.
+- `PaxWaitTimeoutError` (code `WAIT_TIMEOUT`, `last` = last state read) and `PaxWaitAbortedError` (code `WAIT_ABORTED`). Both waits keep going through 429, 5xx and connection errors (`is_transient_wait_error`); any other error is raised.
+- `get_orders` documents its filters (`status`, `market_id`, `from_ms`, `to_ms`, `cursor`, `limit`) and accepts a list for `status`.
+- `normalize_order_status()`: one lower-case spelling per state (`PARTIAL` and `partially_filled` -> `partially_filled`, `canceled` -> `cancelled`).
+- `PaxWSClient.off(event_type, handler)`. Handlers are now dispatched from a copy of the list, so removing one while an event is being delivered is safe.
+
 ## 3.2.4 — 2026-11-30
 
 ### Security

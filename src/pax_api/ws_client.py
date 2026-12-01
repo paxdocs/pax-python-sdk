@@ -127,6 +127,12 @@ class PaxWSClient:
         """Register a handler for a specific event type (e.g. "fast_tick")."""
         self._handlers.setdefault(event_type, []).append(handler)
 
+    def off(self, event_type: str, handler: Callable[[Dict[str, Any]], None]) -> None:
+        """Remove a handler registered with :meth:`on` (no-op if it is not registered)."""
+        lst = self._handlers.get(event_type)
+        if lst and handler in lst:
+            self._handlers[event_type] = [h for h in lst if h is not handler]
+
     def on_any(self, handler: Callable[[Dict[str, Any]], None]) -> None:
         """Register a catch-all handler for every incoming event."""
         self._catch_all.append(handler)
@@ -253,7 +259,7 @@ class PaxWSClient:
                     response_json=evt,
                 ))
             if isinstance(evt_type, str):
-                for cb in self._handlers.get(evt_type, ()):
+                for cb in list(self._handlers.get(evt_type, ())):
                     try:
                         cb(evt)
                     except Exception as e:  # noqa: BLE001

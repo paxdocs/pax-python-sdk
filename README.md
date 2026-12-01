@@ -67,6 +67,33 @@ pax.place_orders_batch([
 ```
 
 `place_order` is a limit BUY of the chosen outcome (`side="yes"` or `"no"`), price 0.01–0.99.
+`get_orders` filters by `status` (one or a list of open, partially_filled, filled, cancelled,
+expired, rejected), `market_id`, `from_ms` / `to_ms` and `cursor` (`data.next_cursor`).
+
+### Price, then wait
+
+```python
+# What 25 USDT buys right now, fee included. Public; nothing is placed.
+q = pax.quote("hadjar-f1-2026", side="yes", amount=25)["data"]
+if not (q["fill"] and q["fill"]["filled_all"]):
+    raise SystemExit("not enough depth")
+print(q["fill"]["avg_price"], q["fill"]["fee_usdt"], q["fill"]["total_usdt"])
+
+placed = pax.place_order(market_id="hadjar-f1-2026", side="yes", price=q["fill"]["worst_price"], size="10")
+
+# Until filled, cancelled, expired or rejected (until="any_fill" also stops at the first fill).
+r = pax.wait_for_fill(placed, market_id="hadjar-f1-2026", timeout=30)
+print(r["status"], r["filled_size"])
+
+# Until the market settles; timeout=None (the default) waits without a limit.
+res = pax.wait_for_settlement("hadjar-f1-2026", timeout=86400)
+print(res["settled_outcome"])
+```
+
+Both waits read the result over REST; a connected `PaxWSClient` passed as `ws=` to
+`wait_for_fill` only ends the wait sooner. They raise `PaxWaitTimeoutError` (`.last` is the last
+state read) or `PaxWaitAbortedError` (when the `stop` `threading.Event` is set), and keep waiting
+through 429, 5xx and connection errors.
 
 ## Fee estimate
 

@@ -17,7 +17,8 @@ from __future__ import annotations
 
 import json as _json
 import secrets
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Union
+import threading
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 from urllib.parse import quote, urlencode, urlsplit
 
 import requests
@@ -26,8 +27,9 @@ from pax_api import audit as _audit
 from pax_api.auth import sign_request
 from pax_api.errors import PaxError, build_error
 from pax_api.retry import run_with_retry
+from pax_api.wait import FINAL_ORDER_STATUSES, normalize_order_status, wait_loop
 
-__version__ = "3.2.4"  # keep in sync with __init__.py + pyproject.toml
+__version__ = "3.3.0"  # keep in sync with __init__.py + pyproject.toml
 
 DEFAULT_BASE_URL = "https://api.predictasiax.com"
 DEFAULT_TIMEOUT = 30.0
@@ -77,6 +79,13 @@ def _index(value: Any, name: str, minimum: int) -> int:
 
 def _seg(value: str) -> str:
     return quote(str(value), safe="")
+
+
+def _data(resp: Any) -> Any:
+    """The ``data`` member of an envelope (the response itself if it has none)."""
+    if isinstance(resp, dict) and "data" in resp:
+        return resp["data"]
+    return resp
 
 
 def _new_idempotency_key() -> str:
@@ -279,6 +288,53 @@ class PaxClient:
         """GET /v1/markets/{id}/resolution — resolver verdict and evidence."""
         return self._request("GET", f"/v1/markets/{_seg(market_id)}/resolution")
 
+    def quote(self, market_id: str, side: str, action: str = "buy",
+              amount: Any = None, shares: Any = None) -> Any:
+        """GET /v1/markets/{id}/quote — price an order without placing it (public).
+
+        A buy takes ``amount`` (USDT to spend), a sell takes ``shares``. ``data.fill`` has
+        ``shares``, ``avg_price``, ``total_usdt`` (fee included), ``fee_usdt``, ``best_price``,
+        ``worst_price`` and ``filled_all`` (False when the book cannot fill the whole size);
+        it is ``None`` when nothing can be filled.
+
+            >>> q = PaxClient().quote(market_id, side="yes", amount=25)["data"]
+        """
+        side = str(side).lower()
+        action = str(action).lower()
+        if side not in ("yes", "no"):
+            raise ValueError("quote: side must be 'yes' or 'no'")
+        if action not in ("buy", "sell"):
+            raise ValueError("quote: action must be 'buy' or 'sell'")
+        params: Dict[str, Any] = {"side": side, "action": action}
+        if action == "buy":
+            if amount is None or not float(amount) > 0:
+                raise ValueError("quote: a buy needs amount (USDT) > 0")
+            params["amount"] = str(amount)
+        else:
+            if shares is None or not float(shares) > 0:
+                raise ValueError("quote: a sell needs shares > 0")
+            params["shares"] = str(shares)
+        return self._request("GET", f"/v1/markets/{_seg(market_id)}/quote", params=params)
+
+    def wait_for_settlement(self, market_id: str, timeout: Optional[float] = None,
+                            poll_interval: float = 30.0,
+                            stop: Optional[threading.Event] = None) -> Dict[str, Any]:
+        """Poll GET /v1/markets/{id}/resolution until ``status`` is ``settled``; return its data
+        (``settled_outcome``, ``settled_outcome_index``, ``settled_at_ms``).
+
+        ``timeout`` in seconds (``None``: no limit; set ``stop`` to end the wait). Raises
+        :class:`~pax_api.wait.PaxWaitTimeoutError` / :class:`~pax_api.wait.PaxWaitAbortedError`.
+        429, 5xx and connection errors keep the wait going; any other error is raised.
+        """
+        def read() -> Tuple[Any, bool]:
+            res = _data(self.get_resolution(market_id))
+            done = isinstance(res, dict) and str(res.get("status") or "").lower() == "settled"
+            return res, done
+
+        res: Dict[str, Any] = wait_loop("market %s settlement" % market_id, read,
+                                        max(1.0, float(poll_interval)), timeout, stop)
+        return res
+
     # ── account (scope portfolio:read / orders:read) ─────────────────────────
     def get_balance(self) -> Any:
         """GET /v1/balance."""
@@ -303,8 +359,98 @@ class PaxClient:
         return self._request("POST", "/v1/ws/token", json_body={})
 
     def get_orders(self, **params: Any) -> Any:
-        """GET /v1/orders — the caller's orders (e.g. ``status="open"``)."""
+        """GET /v1/orders — the caller's orders, newest first.
+
+        Filters: ``status`` (one of, or a comma list / sequence of, open, partially_filled,
+        filled, cancelled, expired, rejected), ``market_id``, ``from_ms`` / ``to_ms`` (creation
+        time), ``cursor`` (``data.next_cursor`` of the previous page, set when a page is full),
+        ``limit`` (1..200, default 50).
+        """
+        st = params.get("status")
+        if isinstance(st, (list, tuple, set, frozenset)):
+            params["status"] = ",".join(str(x) for x in st)
         return self._request("GET", "/v1/orders", params=params)
+
+    def wait_for_fill(self, order: Union[str, Mapping[str, Any]], market_id: Optional[str] = None,
+                      until: str = "final", timeout: Optional[float] = 60.0,
+                      poll_interval: Optional[float] = None, ws: Any = None,
+                      stop: Optional[threading.Event] = None) -> Dict[str, Any]:
+        """Wait until an order is filled or otherwise final; return it as read over REST.
+
+            >>> placed = pax.place_order(market_id=m, side="yes", price="0.55", size="10")
+            >>> r = pax.wait_for_fill(placed, market_id=m, timeout=30)
+            >>> r["status"], r["filled_size"]
+
+        Args:
+            order: an order id, or the response (or its ``data``) of :meth:`place_order`.
+            market_id: the order's market; narrows the lookup, pass it whenever you have it.
+            until: ``"final"`` (filled, cancelled, expired or rejected) or ``"any_fill"``
+                (also stop at the first partial fill).
+            timeout: seconds (default 60; ``None`` or 0: no limit, use ``stop``).
+            poll_interval: seconds between reads (default 2, or 10 when ``ws`` is given).
+            ws: a connected :class:`~pax_api.ws_client.PaxWSClient` signed in for private
+                events; a ``user_orders_update`` for this order ends the wait sooner.
+            stop: a ``threading.Event``; setting it ends the wait.
+
+        Returns ``{"order": {...}, "status": <normalized>, "filled_size": "<decimal>"}``. Raises
+        :class:`~pax_api.wait.PaxWaitTimeoutError` (``last`` = last order seen) or
+        :class:`~pax_api.wait.PaxWaitAbortedError`. 429, 5xx and connection errors keep the
+        wait going; any other error is raised.
+        """
+        if isinstance(order, Mapping):
+            inner = order.get("data")
+            src: Mapping[str, Any] = inner if isinstance(inner, Mapping) else order
+            oid = src.get("order_id") or src.get("orderId") or src.get("id")
+        else:
+            oid = order
+        oid = str(oid or "")
+        if not oid:
+            raise ValueError("wait_for_fill: an order id (or the result of place_order) is required")
+        if until not in ("final", "any_fill"):
+            raise ValueError("wait_for_fill: until must be 'final' or 'any_fill'")
+        interval = max(0.25, float(poll_interval if poll_interval is not None else (10.0 if ws else 2.0)))
+
+        def find() -> Optional[Dict[str, Any]]:
+            cursor: Optional[str] = None
+            for _ in range(3):
+                page = _data(self.get_orders(market_id=market_id, limit=200, cursor=cursor)) or {}
+                for row in page.get("orders") or []:
+                    if str(row.get("id")) == oid:
+                        hit: Dict[str, Any] = row
+                        return hit
+                cursor = page.get("next_cursor")
+                if not cursor:
+                    return None
+            return None
+
+        def read() -> Tuple[Any, bool]:
+            row = find()
+            if row is None:
+                return None, False
+            st = normalize_order_status(row.get("status"))
+            try:
+                filled = float(row.get("filled_size") or 0) > 0
+            except (TypeError, ValueError):
+                filled = False
+            return row, st in FINAL_ORDER_STATUSES or (until == "any_fill" and filled)
+
+        subscribe = None
+        if ws is not None:
+            def subscribe(wake: Callable[[], None]) -> Callable[[], None]:
+                def handler(evt: Dict[str, Any]) -> None:
+                    d = evt.get("data") or evt.get("payload") or evt
+                    eid = None
+                    if isinstance(d, Mapping):
+                        eid = d.get("orderId") or d.get("order_id")
+                    eid = eid or evt.get("orderId") or evt.get("order_id")
+                    if eid is None or str(eid) == oid:
+                        wake()
+                ws.on("user_orders_update", handler)
+                return lambda: ws.off("user_orders_update", handler)
+
+        row = wait_loop("order %s" % oid, read, interval, timeout, stop, subscribe)
+        return {"order": row, "status": normalize_order_status(row.get("status")),
+                "filled_size": str(row.get("filled_size") if row.get("filled_size") is not None else "0")}
 
     def get_order_history(self, limit: Optional[int] = None, cursor: Optional[str] = None) -> Any:
         """GET /v1/orders/history — filled and cancelled orders."""
