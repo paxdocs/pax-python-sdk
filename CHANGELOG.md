@@ -1,5 +1,10 @@
 # Changelog
 
+## 3.3.2 — 2026-12-02
+
+### Security
+- `verify_event`, `verify_chain` and `fields_match_canonical`: the `created_at_ms` binding rejects a `created_at` with an out-of-range day, hour, minute or second (for example 2026-02-30, hour 24, minute or second 60), an offset hour above 23 or minute above 59, and a timestamp followed by a newline. The conversion used `calendar.timegm`, which checks only the month and rolled the other components into a neighbouring date. Both SDKs now give the same verdict on the shared vectors in `tests/fixtures/iso_to_ms_vectors.json` (TypeScript `@predictasiax/api` 3.4.1).
+
 ## 3.3.1 — 2026-12-01
 
 ### Fixed

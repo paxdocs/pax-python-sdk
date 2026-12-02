@@ -249,23 +249,34 @@ _ISO_RE = re.compile(
 
 
 def _iso_to_ms(text: str) -> Optional[int]:
-    """Milliseconds since the epoch for an ISO-8601 timestamp, sub-millisecond digits truncated."""
-    import calendar
+    """Milliseconds since the epoch for an ISO-8601 timestamp, sub-millisecond digits truncated.
 
-    m = _ISO_RE.match(text)
+    Every component must be in range (year 0001-9999, a real calendar day, hour 0-23, minute and
+    second 0-59, offset hours 0-23 and minutes 0-59); anything else is ``None``. Same rules as the
+    TypeScript SDK's ``isoToMs``.
+    """
+    import datetime as _dt
+
+    if not isinstance(text, str):
+        return None
+    m = _ISO_RE.fullmatch(text)  # "$" alone would accept a trailing newline
     if not m:
         return None
     y, mo, d, h, mi, se, frac, zone = m.groups()
     try:
-        secs = calendar.timegm((int(y), int(mo), int(d), int(h), int(mi), int(se), 0, 0, 0))
+        moment = _dt.datetime(int(y), int(mo), int(d), int(h), int(mi), int(se))
     except (ValueError, OverflowError):
         return None
-    ms = secs * 1000 + int(((frac or "") + "000")[:3])
+    off_min = 0
     if zone != "Z":
         z = zone.replace(":", "")
-        off = (int(z[1:3]) * 60 + int(z[3:5])) * 60000
-        ms -= off if z[0] == "+" else -off
-    return ms
+        zh, zm = int(z[1:3]), int(z[3:5])
+        if zh > 23 or zm > 59:
+            return None
+        off_min = (zh * 60 + zm) if z[0] == "+" else -(zh * 60 + zm)
+    days = (moment.date() - _dt.date(1970, 1, 1)).days
+    secs = ((days * 24 + moment.hour) * 60 + moment.minute - off_min) * 60 + moment.second
+    return secs * 1000 + int(((frac or "") + "000")[:3])
 
 
 def _is_int(v: Any) -> bool:
