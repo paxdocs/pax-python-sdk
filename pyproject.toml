@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pax-api"
-version = "3.3.2"
+version = "3.3.3"
 description = "Official Python SDK for the PredictAsiaX Trader Track API — Web3-native prediction markets"
 readme = "README.md"
 requires-python = ">=3.8"
@@ -47,9 +47,9 @@ dev = [
 [project.urls]
 Homepage = "https://predictasiax.com/developer"
 Documentation = "https://docs.predictasiax.com"
-Repository = "https://github.com/predictasiax/pax-python-sdk"
-Issues = "https://github.com/predictasiax/pax-python-sdk/issues"
+Download = "https://docs.predictasiax.com/downloads#sdk-python"
 Changelog = "https://docs.predictasiax.com/changelog"
+Support = "https://predictasiax.com/support"
 
 [tool.setuptools.packages.find]
 where = ["src"]

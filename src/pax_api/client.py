@@ -29,7 +29,7 @@ from pax_api.errors import PaxError, build_error
 from pax_api.retry import run_with_retry
 from pax_api.wait import FINAL_ORDER_STATUSES, normalize_order_status, wait_loop
 
-__version__ = "3.3.2"  # keep in sync with __init__.py + pyproject.toml
+__version__ = "3.3.3"  # keep in sync with __init__.py + pyproject.toml
 
 DEFAULT_BASE_URL = "https://api.predictasiax.com"
 DEFAULT_TIMEOUT = 30.0

@@ -214,16 +214,9 @@ status = pax.get_application(res["data"]["application_code"])
 print(status["data"]["status"])           # submitted → in_review → approved / declined
 ```
 
-## Development
+## Support
 
-```bash
-git clone https://github.com/predictasiax/pax-python-sdk
-cd pax-python-sdk
-pip install -e ".[dev]"
-pytest                 # run all tests
-ruff check src tests   # lint
-mypy src               # type-check
-```
+Questions and bug reports: <mailto:support@predictasiax.com>.
 
 ## Links
 

@@ -1,5 +1,10 @@
 # Changelog
 
+## 3.3.3 — 2026-12-05
+
+### Changed
+- Package links: Download points to docs.predictasiax.com/downloads, and questions and bug reports go to support@predictasiax.com. No code changes.
+
 ## 3.3.2 — 2026-12-02
 
 ### Security
