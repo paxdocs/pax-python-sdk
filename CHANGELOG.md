@@ -1,5 +1,10 @@
 # Changelog
 
+## 3.4.1 — 2026-12-08
+
+### Added
+- `place_order` takes `action` (`"buy"`, default, or `"sell"` to sell shares of the outcome you hold) and `order_type` (`"limit"`, default, `"market"`, `"ioc"`, `"fok"`, `"post_only"`), as `POST /v1/orders` accepts. A market order takes no price: pass `price=None`. Before 3.4.1 the SDK could only place limit buys; other orders needed `request()`.
+
 ## 3.4.0 — 2026-12-08
 
 ### Added

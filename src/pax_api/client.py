@@ -31,7 +31,7 @@ from pax_api.errors import PaxError, build_error
 from pax_api.retry import run_with_retry
 from pax_api.wait import FINAL_ORDER_STATUSES, normalize_order_status, wait_loop
 
-__version__ = "3.4.0"  # keep in sync with __init__.py + pyproject.toml
+__version__ = "3.4.1"  # keep in sync with __init__.py + pyproject.toml
 
 DEFAULT_BASE_URL = "https://api.predictasiax.com"
 DEFAULT_TIMEOUT = 30.0
@@ -474,12 +474,16 @@ class PaxClient:
     def place_order(self, market_id: str, side: str, price: Any, size: Any,
                     client_order_id: Optional[str] = None, funding_mode: Optional[str] = None,
                     idempotency_key: Optional[str] = None, *, on_behalf_of: Optional[str] = None,
-                    subaccount_slot: Optional[int] = None) -> Any:
-        """POST /v1/orders — limit BUY of one outcome.
+                    subaccount_slot: Optional[int] = None, action: Optional[str] = None,
+                    order_type: Optional[str] = None) -> Any:
+        """POST /v1/orders — an order on one outcome (a limit buy unless told otherwise).
 
         Args:
-            side: ``"yes"`` or ``"no"`` — the outcome to buy.
-            price: Limit price, 0.01..0.99 (decimal string or number).
+            side: ``"yes"`` or ``"no"`` — the outcome.
+            price: Limit price, 0.0001..0.9999 (decimal string or number). ``None`` only with
+                ``order_type="market"``, which takes no price.
+            action: ``"buy"`` (default) or ``"sell"`` (sells shares of the outcome you hold).
+            order_type: ``"limit"`` (default), ``"market"``, ``"ioc"``, ``"fok"`` or ``"post_only"``.
             size: Shares (> 0).
             client_order_id: Engine-side dedupe key. Generated once per call when
                 omitted, so a retried request can never place a second order.
@@ -490,14 +494,29 @@ class PaxClient:
         """
         s = str(side).lower()
         if s not in ("yes", "no"):
-            raise ValueError("side must be 'yes' or 'no' (the outcome to buy)")
+            raise ValueError("side must be 'yes' or 'no' (the outcome)")
+        act = None if action is None else str(action).lower()
+        if act is not None and act not in ("buy", "sell"):
+            raise ValueError("action must be 'buy' or 'sell'")
+        ot = None if order_type is None else str(order_type).lower()
+        if ot is not None and ot not in ("limit", "market", "ioc", "fok", "post_only"):
+            raise ValueError("order_type must be limit, market, ioc, fok or post_only")
+        if ot == "market" and price is not None:
+            raise ValueError("a market order takes no price (use order_type='ioc' to bound the fill)")
+        if ot != "market" and price is None:
+            raise ValueError("price is required unless order_type is 'market'")
         body: Dict[str, Any] = {
             "market_id": market_id,
             "side": s,
-            "price": str(price),
             "size": str(size),
             "client_order_id": client_order_id or ("pax-sdk-" + secrets.token_hex(12)),
         }
+        if ot != "market":
+            body["price"] = str(price)
+        if act is not None:
+            body["action"] = act
+        if ot is not None:
+            body["order_type"] = ot
         if funding_mode is not None:
             body["funding_mode"] = funding_mode
         if subaccount_slot is not None:

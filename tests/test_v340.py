@@ -142,3 +142,21 @@ def test_data_exports_and_download():
         pax.download_export("trades", "../etc")
     with pytest.raises(ValueError):
         pax.download_export("users", "2026-12-06")
+
+
+@responses.activate
+def test_place_order_action_and_order_type():
+    responses.add(responses.POST, BASE + "/v1/orders", json=_ok({"order_id": "o1"}))
+    pax = PaxClient(api_key="pax_live_dummy", max_retries=1)
+    pax.place_order("m1", "yes", "0.6", "5", action="sell", order_type="ioc")
+    pax.place_order("m1", "no", None, "3", order_type="market")
+    b0 = json.loads(responses.calls[0].request.body)
+    b1 = json.loads(responses.calls[1].request.body)
+    assert (b0["action"], b0["order_type"], b0["price"]) == ("sell", "ioc", "0.6")
+    assert b1["order_type"] == "market" and "price" not in b1 and "action" not in b1
+    with pytest.raises(ValueError):
+        pax.place_order("m1", "yes", "0.5", "1", order_type="market")
+    with pytest.raises(ValueError):
+        pax.place_order("m1", "yes", None, "1")
+    with pytest.raises(ValueError):
+        pax.place_order("m1", "yes", "0.5", "1", action="short")
