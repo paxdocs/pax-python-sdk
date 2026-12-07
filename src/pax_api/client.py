@@ -16,6 +16,7 @@ The base URL is the origin only; every method adds the ``/v1/...`` path. A
 from __future__ import annotations
 
 import json as _json
+import re
 import secrets
 import threading
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
@@ -24,12 +25,13 @@ from urllib.parse import quote, urlencode, urlsplit
 import requests
 
 from pax_api import audit as _audit
+from pax_api import webhooks as _webhooks
 from pax_api.auth import sign_request
 from pax_api.errors import PaxError, build_error
 from pax_api.retry import run_with_retry
 from pax_api.wait import FINAL_ORDER_STATUSES, normalize_order_status, wait_loop
 
-__version__ = "3.3.3"  # keep in sync with __init__.py + pyproject.toml
+__version__ = "3.4.0"  # keep in sync with __init__.py + pyproject.toml
 
 DEFAULT_BASE_URL = "https://api.predictasiax.com"
 DEFAULT_TIMEOUT = 30.0
@@ -381,7 +383,8 @@ class PaxClient:
         Filters: ``status`` (one of, or a comma list / sequence of, open, partially_filled,
         filled, cancelled, expired, rejected), ``market_id``, ``from_ms`` / ``to_ms`` (creation
         time), ``cursor`` (``data.next_cursor`` of the previous page, set when a page is full),
-        ``limit`` (1..200, default 50).
+        ``limit`` (1..200, default 50), ``on_behalf_of`` (a connected user's ``account_ref``),
+        ``subaccount_slot``.
         """
         st = params.get("status")
         if isinstance(st, (list, tuple, set, frozenset)):
@@ -470,7 +473,8 @@ class PaxClient:
     # ── trading (scope orders:create / orders:cancel) ───────────────────────
     def place_order(self, market_id: str, side: str, price: Any, size: Any,
                     client_order_id: Optional[str] = None, funding_mode: Optional[str] = None,
-                    idempotency_key: Optional[str] = None) -> Any:
+                    idempotency_key: Optional[str] = None, *, on_behalf_of: Optional[str] = None,
+                    subaccount_slot: Optional[int] = None) -> Any:
         """POST /v1/orders — limit BUY of one outcome.
 
         Args:
@@ -481,6 +485,8 @@ class PaxClient:
                 omitted, so a retried request can never place a second order.
             funding_mode: Optional, passed through as ``funding_mode``.
             idempotency_key: Optional Idempotency-Key header (generated if omitted).
+            on_behalf_of: ``account_ref`` of a user connected to your app (scope ``trade``).
+            subaccount_slot: Trade from one of your subaccount slots.
         """
         s = str(side).lower()
         if s not in ("yes", "no"):
@@ -494,6 +500,10 @@ class PaxClient:
         }
         if funding_mode is not None:
             body["funding_mode"] = funding_mode
+        if subaccount_slot is not None:
+            body["subaccount_slot"] = int(subaccount_slot)
+        if on_behalf_of is not None:
+            body["on_behalf_of"] = on_behalf_of
         return self._request("POST", "/v1/orders", json_body=body, idempotency_key=idempotency_key)
 
     def place_orders_batch(self, orders: Sequence[Mapping[str, Any]],
@@ -510,9 +520,11 @@ class PaxClient:
         return self._request("POST", "/v1/orders/batch", json_body={"orders": wire},
                              idempotency_key=idempotency_key)
 
-    def cancel_order(self, order_id: str) -> Any:
-        """DELETE /v1/orders/{id}."""
-        return self._request("DELETE", f"/v1/orders/{_seg(order_id)}")
+    def cancel_order(self, order_id: str, *, on_behalf_of: Optional[str] = None,
+                     subaccount_slot: Optional[int] = None) -> Any:
+        """DELETE /v1/orders/{id} — your order, a subaccount slot's, or a connected user's."""
+        return self._request("DELETE", f"/v1/orders/{_seg(order_id)}",
+                             params={"on_behalf_of": on_behalf_of, "subaccount_slot": subaccount_slot})
 
     def cancel_all_orders(self, market_id: Optional[str] = None) -> Any:
         """POST /v1/orders/cancel-all — every resting order, or one market's."""
@@ -613,6 +625,222 @@ class PaxClient:
     verify_merkle_proof = staticmethod(_audit.verify_merkle_proof)
     verify_event_hash = staticmethod(_audit.verify_event_hash)
     expected_proof_length = staticmethod(_audit.expected_proof_length)
+
+    # ── generic ──────────────────────────────────────────────────────────────
+    def request(self, method: str, path: str, params: Optional[Mapping[str, Any]] = None,
+                json_body: Optional[Any] = None, idempotency_key: Optional[str] = None) -> Any:
+        """Call any documented endpoint not wrapped yet (same auth, retries and envelope)."""
+        if not str(path).startswith("/"):
+            raise ValueError("path must start with '/' (e.g. '/v1/markets/movers')")
+        return self._request(method, path, params=params, json_body=json_body, idempotency_key=idempotency_key)
+
+    # ── webhooks (builder key) ───────────────────────────────────────────────
+    def list_webhooks(self) -> Any:
+        """GET /v1/webhooks."""
+        return self._request("GET", "/v1/webhooks")
+
+    def create_webhook(self, app_id: str, url: str, events: Sequence[str],
+                       label: Optional[str] = None, description: Optional[str] = None) -> Any:
+        """POST /v1/webhooks — ``data.signing_secret`` is shown once; store it."""
+        body: Dict[str, Any] = {"app_id": app_id, "url": url, "events": list(events)}
+        if label is not None:
+            body["label"] = label
+        if description is not None:
+            body["description"] = description
+        return self._request("POST", "/v1/webhooks", json_body=body)
+
+    def get_webhook(self, webhook_id: str) -> Any:
+        """GET /v1/webhooks/{id}."""
+        return self._request("GET", f"/v1/webhooks/{_seg(webhook_id)}")
+
+    def update_webhook(self, webhook_id: str, **fields: Any) -> Any:
+        """PATCH /v1/webhooks/{id} — ``url``, ``events``, ``label``, ``description``, ``status``."""
+        return self._request("PATCH", f"/v1/webhooks/{_seg(webhook_id)}",
+                             json_body={k: v for k, v in fields.items() if v is not None})
+
+    def delete_webhook(self, webhook_id: str) -> Any:
+        """DELETE /v1/webhooks/{id}."""
+        return self._request("DELETE", f"/v1/webhooks/{_seg(webhook_id)}")
+
+    def rotate_webhook_secret(self, webhook_id: str) -> Any:
+        """POST /v1/webhooks/{id}/rotate-secret — the old secret keeps signing for 24h."""
+        return self._request("POST", f"/v1/webhooks/{_seg(webhook_id)}/rotate-secret", json_body={})
+
+    def list_webhook_deliveries(self, webhook_id: str, **params: Any) -> Any:
+        """GET /v1/webhooks/{id}/deliveries."""
+        return self._request("GET", f"/v1/webhooks/{_seg(webhook_id)}/deliveries", params=params)
+
+    def replay_webhook_delivery(self, webhook_id: str, delivery_id: str) -> Any:
+        """POST /v1/webhooks/{id}/deliveries/{delivery_id}/replay."""
+        return self._request("POST", f"/v1/webhooks/{_seg(webhook_id)}/deliveries/{_seg(delivery_id)}/replay",
+                             json_body={})
+
+    def test_webhook(self, webhook_id: str, event_type: Optional[str] = None,
+                     data: Optional[Mapping[str, Any]] = None) -> Any:
+        """POST /v1/webhooks/{id}/test — a signed sample (``is_test_event: true``)."""
+        body: Dict[str, Any] = {}
+        if event_type:
+            body["event_type"] = event_type
+        if data:
+            body["data"] = dict(data)
+        return self._request("POST", f"/v1/webhooks/{_seg(webhook_id)}/test", json_body=body)
+
+    def list_webhook_events(self, **params: Any) -> Any:
+        """GET /v1/webhook-events — your events as queued for delivery."""
+        return self._request("GET", "/v1/webhook-events", params=params)
+
+    # ── connect a user from a bot / CLI (device flow, builder key) ───────────
+    def start_device_connect(self, client_id: str, scope: Union[str, Sequence[str], None] = None) -> Any:
+        """POST /v1/connect/device — show ``data.verification_uri_complete`` to the user."""
+        body: Dict[str, Any] = {"client_id": client_id}
+        if scope:
+            body["scope"] = scope if isinstance(scope, str) else " ".join(scope)
+        return self._request("POST", "/v1/connect/device", json_body=body)
+
+    def poll_device_connect(self, device_code: str) -> Any:
+        """POST /v1/connect/device/token — ``{status: pending}`` or ``{status: connected, connection}``.
+
+        Raises ACCESS_DENIED (403), DEVICE_REQUEST_EXPIRED (410) or DEVICE_CODE_INVALID (404)."""
+        return self._request("POST", "/v1/connect/device/token", json_body={"device_code": device_code})
+
+    def wait_for_connection(self, device: Union[str, Mapping[str, Any]], interval: Optional[float] = None,
+                            timeout: Optional[float] = None, stop: Optional[threading.Event] = None) -> Dict[str, Any]:
+        """Poll until the user approves; returns the connection (``account_ref``, ``scopes``, ...).
+
+        ``device`` is the ``start_device_connect`` response (or its ``data``, or a device code).
+        Raises the API error when the user declines or the request expires; 429 / 5xx / network
+        errors are retried."""
+        d = _data(device) if not isinstance(device, str) else {"device_code": device}
+        code = d.get("device_code")
+        if not code:
+            raise ValueError("device_code missing")
+        every = interval if interval is not None else max(5.0, float(d.get("interval") or 5))
+        limit = timeout if timeout is not None else float(d.get("expires_in") or 600)
+
+        def read() -> Tuple[Any, bool]:
+            r = _data(self.poll_device_connect(code))
+            return r, isinstance(r, dict) and r.get("status") == "connected"
+
+        state = wait_loop("connect request", read, every, limit, stop=stop)
+        return state.get("connection") if isinstance(state, dict) else state
+
+    # ── public trader profiles (no key) ──────────────────────────────────────
+    def get_trader(self, name: str) -> Any:
+        """GET /v1/traders/{public name}."""
+        return self._request("GET", f"/v1/traders/{_seg(name)}")
+
+    def get_trader_trades(self, name: str, limit: Optional[int] = None) -> Any:
+        """GET /v1/traders/{public name}/trades."""
+        return self._request("GET", f"/v1/traders/{_seg(name)}/trades", params={"limit": limit})
+
+    # ── public daily data files (no key) ─────────────────────────────────────
+    def data_exports(self) -> Dict[str, Any]:
+        """GET /v1/data/exports — the manifest of daily files (path, rows, bytes, sha256)."""
+        r = self._session.get(self.base_url + "/v1/data/exports", timeout=self.timeout,
+                              headers={"Accept": "application/json"})
+        if r.status_code != 200:
+            raise PaxError("HTTP_%d" % r.status_code, "GET /v1/data/exports failed", r.status_code)
+        return r.json()
+
+    def download_export(self, kind: str, date: str) -> bytes:
+        """One UTC day's file as gzip-compressed CSV bytes. ``kind`` is ``trades`` or ``markets``."""
+        if kind not in ("trades", "markets"):
+            raise ValueError("kind must be 'trades' or 'markets'")
+        if not re.match(r"^\d{4}-\d{2}-\d{2}$", str(date)):
+            raise ValueError("date must be YYYY-MM-DD")
+        path = f"/v1/data/exports/{kind}/{date}.csv.gz"
+        r = self._session.get(self.base_url + path, timeout=self.timeout)
+        if r.status_code != 200:
+            raise PaxError("HTTP_%d" % r.status_code, "GET %s failed" % path, r.status_code)
+        return r.content
+
+    # ── builder fee ──────────────────────────────────────────────────────────
+    def get_builder_fee(self, builder_id: Optional[str] = None) -> Any:
+        """GET /v1/builders/me/fee, or a builder's public rate with ``builder_id``."""
+        if builder_id:
+            return self._request("GET", f"/v1/builders/{_seg(builder_id)}/fee")
+        return self._request("GET", "/v1/builders/me/fee")
+
+    def schedule_builder_fee(self, taker_bps: int, maker_bps: int) -> Any:
+        """PUT /v1/builders/me/fee — schedules a rate change (takes effect after the notice period)."""
+        return self._request("PUT", "/v1/builders/me/fee",
+                             json_body={"taker_bps": int(taker_bps), "maker_bps": int(maker_bps)})
+
+    def cancel_pending_builder_fee(self) -> Any:
+        """DELETE /v1/builders/me/fee/pending."""
+        return self._request("DELETE", "/v1/builders/me/fee/pending")
+
+    def get_builder_fee_earnings(self, days: Optional[int] = None) -> Any:
+        """GET /v1/builders/me/fee-earnings."""
+        return self._request("GET", "/v1/builders/me/fee-earnings", params={"days": days})
+
+    def get_builder_fee_ledger(self, from_ms: Optional[int] = None, to_ms: Optional[int] = None) -> Any:
+        """GET /v1/builders/me/fee-ledger."""
+        return self._request("GET", "/v1/builders/me/fee-ledger", params={"from_ms": from_ms, "to_ms": to_ms})
+
+    def list_builder_fee_approvals(self) -> Any:
+        """GET /v1/builder-fee-approvals — the builders you allow to charge you a fee."""
+        return self._request("GET", "/v1/builder-fee-approvals")
+
+    def approve_builder_fee(self, builder_id: str, max_taker_bps: int, max_maker_bps: int) -> Any:
+        """POST /v1/builder-fee-approvals."""
+        return self._request("POST", "/v1/builder-fee-approvals", json_body={
+            "builder_id": builder_id, "max_taker_bps": int(max_taker_bps), "max_maker_bps": int(max_maker_bps)})
+
+    def revoke_builder_fee_approval(self, builder_id: str) -> Any:
+        """DELETE /v1/builder-fee-approvals/{builder_id}."""
+        return self._request("DELETE", f"/v1/builder-fee-approvals/{_seg(builder_id)}")
+
+    # ── price alerts ─────────────────────────────────────────────────────────
+    def list_price_alerts(self, status: Optional[str] = None, market_id: Optional[str] = None,
+                          limit: Optional[int] = None) -> Any:
+        """GET /v1/price-alerts."""
+        return self._request("GET", "/v1/price-alerts",
+                             params={"status": status, "market_id": market_id, "limit": limit})
+
+    def create_price_alert(self, market_id: str, condition: str, price: Any,
+                           outcome: Optional[str] = None, label: Optional[str] = None) -> Any:
+        """POST /v1/price-alerts — one-shot; fires ``price.alert.triggered`` the first time it holds."""
+        body: Dict[str, Any] = {"market_id": market_id, "condition": condition, "price": str(price)}
+        if outcome is not None:
+            body["outcome"] = outcome
+        if label is not None:
+            body["label"] = label
+        return self._request("POST", "/v1/price-alerts", json_body=body)
+
+    def get_price_alert(self, alert_id: str) -> Any:
+        """GET /v1/price-alerts/{id}."""
+        return self._request("GET", f"/v1/price-alerts/{_seg(alert_id)}")
+
+    def cancel_price_alert(self, alert_id: str) -> Any:
+        """DELETE /v1/price-alerts/{id}."""
+        return self._request("DELETE", f"/v1/price-alerts/{_seg(alert_id)}")
+
+    # ── leaderboard (public) ─────────────────────────────────────────────────
+    def get_leaderboard(self, **params: Any) -> Any:
+        """GET /v1/leaderboard — ``window``, ``dimension``, ``category``, ``limit``, ``offset``."""
+        return self._request("GET", "/v1/leaderboard", params=params)
+
+    def get_largest_trades(self, window: Optional[str] = None, limit: Optional[int] = None) -> Any:
+        """GET /v1/trades/largest."""
+        return self._request("GET", "/v1/trades/largest", params={"window": window, "limit": limit})
+
+    # ── builder account ──────────────────────────────────────────────────────
+    def get_builder(self) -> Any:
+        """GET /v1/builders/me."""
+        return self._request("GET", "/v1/builders/me")
+
+    def get_builder_tier_progress(self) -> Any:
+        """GET /v1/builders/me/tier-progress."""
+        return self._request("GET", "/v1/builders/me/tier-progress")
+
+    def get_builder_leaderboard_rank(self) -> Any:
+        """GET /v1/builders/me/leaderboard-rank."""
+        return self._request("GET", "/v1/builders/me/leaderboard-rank")
+
+    # webhook signature helpers (also importable from pax_api)
+    verify_webhook_signature = staticmethod(_webhooks.verify_webhook_signature)
+    construct_webhook_event = staticmethod(_webhooks.construct_webhook_event)
 
     # ── lifecycle ────────────────────────────────────────────────────────────
     def close(self) -> None:

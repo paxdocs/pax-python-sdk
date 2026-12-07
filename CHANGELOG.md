@@ -1,5 +1,19 @@
 # Changelog
 
+## 3.4.0 — 2026-12-08
+
+### Added
+- Webhook signature verification: `verify_webhook_signature(raw_body, header, secrets, tolerance_ms=300000)`, `construct_webhook_event(...)` (raises `PaxWebhookSignatureError`, code `WEBHOOK_SIGNATURE_INVALID`), `parse_webhook_signature_header()` and `WEBHOOK_EVENT_TYPES`. Accepts a list of secrets, so both secrets verify during the 24h after `rotate_webhook_secret`.
+- Webhook endpoints: `list_webhooks`, `create_webhook(app_id, url, events, label=None, description=None)`, `get_webhook`, `update_webhook`, `delete_webhook`, `rotate_webhook_secret`, `list_webhook_deliveries`, `replay_webhook_delivery`, `test_webhook(id, event_type=None, data=None)`, `list_webhook_events`.
+- Connect a user from a bot or CLI (device flow): `start_device_connect(client_id, scope)`, `poll_device_connect(device_code)` and `wait_for_connection(device, interval=None, timeout=None, stop=None)`, which returns the connection once the user approves and raises `ACCESS_DENIED` / `DEVICE_REQUEST_EXPIRED`.
+- `place_order`, `cancel_order` and `get_orders` take `on_behalf_of` (a connected user's `account_ref`) and `subaccount_slot`.
+- Public trader profiles: `get_trader(name)`, `get_trader_trades(name, limit=None)`.
+- Public daily data files: `data_exports()` (manifest with sha256) and `download_export(kind, date)` (gzip CSV bytes).
+- Builder fee: `get_builder_fee`, `schedule_builder_fee(taker_bps, maker_bps)`, `cancel_pending_builder_fee`, `get_builder_fee_earnings`, `get_builder_fee_ledger`; user approvals `list_builder_fee_approvals`, `approve_builder_fee`, `revoke_builder_fee_approval`.
+- Price alerts: `list_price_alerts`, `create_price_alert`, `get_price_alert`, `cancel_price_alert`.
+- `get_leaderboard`, `get_largest_trades`, `get_builder`, `get_builder_tier_progress`, `get_builder_leaderboard_rank`.
+- `request(method, path, params=None, json_body=None)` for any documented endpoint not wrapped yet.
+
 ## 3.3.3 — 2026-12-05
 
 ### Changed

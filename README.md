@@ -161,6 +161,58 @@ leaving private channels silently quiet. `api_base_url` must be `https://` (clea
 for a loopback host) and may not carry credentials. See
 `examples/03_websocket.py`.
 
+## Webhooks
+
+Register an endpoint for one of your apps, then verify every delivery against the raw body:
+
+```python
+hook = pax.create_webhook(app_id="app_...", url="https://example.com/pax",
+                          events=["trade.filled", "deposit.credited", "market.resolved"])
+secret = hook["data"]["signing_secret"]  # shown once
+
+from pax_api import construct_webhook_event, PaxWebhookSignatureError
+
+def handle(raw_body: bytes, signature_header: str):
+    try:
+        event = construct_webhook_event(raw_body, signature_header, [secret])
+    except PaxWebhookSignatureError:
+        return 400
+    if event["event_type"] == "deposit.credited":
+        ...
+    return 200
+```
+
+Pass both the new and the previous secret for 24h after `rotate_webhook_secret`. `test_webhook(id, event_type="market.created")` sends a signed sample.
+
+## Connect a user from a bot or CLI
+
+```python
+req = pax.start_device_connect(client_id="app_...", scope=["trade", "read_positions"])
+print("Approve here:", req["data"]["verification_uri_complete"])
+conn = pax.wait_for_connection(req)          # returns once the user approves
+pax.place_order(market_id="...", side="yes", price="0.42", size="10",
+                on_behalf_of=conn["account_ref"])
+```
+
+## Public data
+
+```python
+pax = PaxClient()                                   # no key
+name = pax.get_leaderboard(limit=1)["data"]["traders"][0]["trader"]   # public name
+pax.get_trader(name)
+pax.get_trader_trades(name, limit=50)
+manifest = pax.data_exports()                       # daily files with sha256
+gz = pax.download_export("trades", "2026-12-06")    # gzip CSV bytes
+```
+
+## Builder fee and price alerts
+
+```python
+pax.get_builder_fee()
+pax.schedule_builder_fee(taker_bps=20, maker_bps=5)   # takes effect after the notice period
+pax.create_price_alert(market_id="...", condition="above", price="0.65")  # fires price.alert.triggered
+```
+
 ## Error handling
 
 Every response error becomes a typed exception:
