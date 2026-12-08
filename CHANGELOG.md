@@ -1,5 +1,11 @@
 # Changelog
 
+## 3.4.2 — 2026-12-08
+
+### Added
+- `get_trader_trades` pages through a trader's full history: `cursor` (the previous page's `data.next_cursor`) and filters `market_id`, `side`, `role` (`"taker"` / `"maker"`), `since_ms`, `until_ms`, `min_notional`. `iter_trader_trades(name, page_size=500, **filters)` yields every trade.
+- `get_trader_positions(name, limit=None, offset=None, sort=None)`: `GET /v1/traders/{name}/positions`, the trader's positions with their value, unrealized P&L and status, and a summary over all of them.
+
 ## 3.4.1 — 2026-12-08
 
 ### Added

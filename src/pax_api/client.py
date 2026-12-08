@@ -19,7 +19,7 @@ import json as _json
 import re
 import secrets
 import threading
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple, Union
 from urllib.parse import quote, urlencode, urlsplit
 
 import requests
@@ -31,7 +31,7 @@ from pax_api.errors import PaxError, build_error
 from pax_api.retry import run_with_retry
 from pax_api.wait import FINAL_ORDER_STATUSES, normalize_order_status, wait_loop
 
-__version__ = "3.4.1"  # keep in sync with __init__.py + pyproject.toml
+__version__ = "3.4.2"  # keep in sync with __init__.py + pyproject.toml
 
 DEFAULT_BASE_URL = "https://api.predictasiax.com"
 DEFAULT_TIMEOUT = 30.0
@@ -748,9 +748,54 @@ class PaxClient:
         """GET /v1/traders/{public name}."""
         return self._request("GET", f"/v1/traders/{_seg(name)}")
 
-    def get_trader_trades(self, name: str, limit: Optional[int] = None) -> Any:
-        """GET /v1/traders/{public name}/trades."""
-        return self._request("GET", f"/v1/traders/{_seg(name)}/trades", params={"limit": limit})
+    def get_trader_trades(
+        self,
+        name: str,
+        limit: Optional[int] = None,
+        cursor: Optional[str] = None,
+        market_id: Optional[str] = None,
+        side: Optional[str] = None,
+        role: Optional[str] = None,
+        since_ms: Optional[int] = None,
+        until_ms: Optional[int] = None,
+        min_notional: Optional[Union[str, float]] = None,
+    ) -> Any:
+        """GET /v1/traders/{public name}/trades — newest first, each with its ``role``.
+
+        One page (``limit`` 1-500, default 100). ``data.next_cursor`` is set while older trades
+        remain: pass it back as ``cursor`` (with the same filters) for the next page. Filters:
+        ``market_id``, ``side`` (``"yes"`` / ``"no"``, the trader's side), ``role``
+        (``"taker"`` / ``"maker"``), ``since_ms`` / ``until_ms`` (Unix ms, since inclusive,
+        until exclusive), ``min_notional`` (USDT). :meth:`iter_trader_trades` walks every page.
+        """
+        return self._request("GET", f"/v1/traders/{_seg(name)}/trades", params={
+            "limit": limit, "cursor": cursor, "market_id": market_id, "side": side, "role": role,
+            "since_ms": since_ms, "until_ms": until_ms,
+            "min_notional": None if min_notional is None else str(min_notional),
+        })
+
+    def iter_trader_trades(self, name: str, page_size: int = 500, **filters: Any) -> Iterator[Dict[str, Any]]:
+        """Every trade of a trader, newest first, page by page (``get_trader_trades`` filters apply)."""
+        cursor: Optional[str] = None
+        while True:
+            page = _data(self.get_trader_trades(name, limit=page_size, cursor=cursor, **filters)) or {}
+            for row in page.get("trades") or []:
+                yield row
+            cursor = page.get("next_cursor")
+            if not cursor:
+                return
+
+    def get_trader_positions(
+        self, name: str, limit: Optional[int] = None, offset: Optional[int] = None, sort: Optional[str] = None,
+    ) -> Any:
+        """GET /v1/traders/{public name}/positions — the trader's positions, valued at the public price.
+
+        ``data.summary`` totals every position; ``data.positions`` is one page (``limit`` 1-500,
+        default 100, from ``offset``), sorted by ``sort``: ``"value"`` (default), ``"pnl"``,
+        ``"shares"`` or ``"recent"``.
+        """
+        return self._request("GET", f"/v1/traders/{_seg(name)}/positions",
+                             params={"limit": limit, "offset": offset, "sort": sort})
 
     # ── public daily data files (no key) ─────────────────────────────────────
     def data_exports(self) -> Dict[str, Any]:

@@ -200,7 +200,10 @@ pax.place_order(market_id="...", side="yes", price="0.42", size="10",
 pax = PaxClient()                                   # no key
 name = pax.get_leaderboard(limit=1)["data"]["traders"][0]["trader"]   # public name
 pax.get_trader(name)
-pax.get_trader_trades(name, limit=50)
+pax.get_trader_trades(name, limit=50, side="yes", since_ms=1764547200000)   # one page; data.next_cursor continues
+for t in pax.iter_trader_trades(name, role="maker"):                    # every page
+    print(t["executed_at_ms"], t["side"], t["notional_usdt"])
+pax.get_trader_positions(name, sort="pnl")                              # data.summary + data.positions
 manifest = pax.data_exports()                       # daily files with sha256
 gz = pax.download_export("trades", "2026-12-06")    # gzip CSV bytes
 ```
